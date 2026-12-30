@@ -57,6 +57,7 @@ extern "C" {
 #define NM_INTEL_REQ_FLAG_INTERNAL_ASTC_DECODE (1U << 4) /* Emit ASTC LDR 2D->RGBA8 CS */
 #define NM_INTEL_REQ_FLAG_CAPTURE_DISASM       (1U << 5) /* Populate disasm_ptr text */
 #define NM_INTEL_REQ_FLAG_XE3_NO_VRT           (1U << 6) /* Pin Xe3 VRT to fixed 128 GRFs */
+#define NM_INTEL_REQ_FLAG_HAS_EXT_PTR          (1U << 7) /* reserved0 points to nm_intel_compile_ext_v1 */
 
 /* Active Xe3-only (gfx_verx10 == 300) hardware offload bitmask (xe3_offload_flags) */
 #define NM_INTEL_XE3_OFFLOAD_VRT            (1U << 0) /* Dynamic 32..256 GRF VRT quota */
@@ -138,6 +139,22 @@ struct nm_intel_shader_reloc_v1 {
 	uint32_t delta;    /* Constant addend added to target value before patching */
 };
 
+struct nm_intel_func_const_v1 {
+	const char    *name;      /* Optional UTF-8 constant name (NULL => match by index) */
+	uint32_t       index;     /* Function constant index when name == NULL */
+	uint32_t       data_type; /* Metal MTLDataType (0 => infer from AIR metadata) */
+	const uint8_t *data;      /* Raw constant value bytes (<= 32 bytes) */
+	uint32_t       data_size; /* Byte length of data */
+	uint32_t       reserved;  /* Must be 0 */
+};
+
+struct nm_intel_compile_ext_v1 {
+	uint32_t                             struct_size;      /* sizeof(struct nm_intel_compile_ext_v1) */
+	uint32_t                             func_const_count; /* Count of entries in func_consts[] */
+	const struct nm_intel_func_const_v1 *func_consts;      /* Optional MTLFunctionConstantValues array */
+	uint64_t                             reserved0;        /* Must be 0 */
+};
+
 struct nm_intel_compile_req_v1 {
 	uint32_t       abi_version;            /* NM_INTEL_ABI_VERSION */
 	uint32_t       struct_size;            /* sizeof(struct nm_intel_compile_req_v1) */
@@ -151,7 +168,7 @@ struct nm_intel_compile_req_v1 {
 	uint64_t       stage_table_gpu_va;     /* Optional hint; Stage Table VA is pushed */
 	uint32_t       override_local_size[3]; /* Runtime threadgroup size when AIR has 0 */
 	uint32_t       num_color_attachments;  /* FS render target count (0 => auto) */
-	uint64_t       reserved0;              /* Must be 0 */
+	uint64_t       reserved0;              /* 0, or const nm_intel_compile_ext_v1* if HAS_EXT_PTR */
 };
 
 struct nm_intel_compiled_shader_v1 {
@@ -276,6 +293,10 @@ void nm_intel_free_shader_v1(
 
 NM_INTEL_STATIC_ASSERT(sizeof(struct nm_intel_shader_reloc_v1) == 16U,
                        "nm_intel_shader_reloc_v1 size must be 16 bytes");
+NM_INTEL_STATIC_ASSERT(sizeof(struct nm_intel_func_const_v1) == 32U,
+                       "nm_intel_func_const_v1 size must be 32 bytes");
+NM_INTEL_STATIC_ASSERT(sizeof(struct nm_intel_compile_ext_v1) == 24U,
+                       "nm_intel_compile_ext_v1 size must be 24 bytes");
 NM_INTEL_STATIC_ASSERT(sizeof(struct nm_intel_compile_req_v1) == 80U,
                        "nm_intel_compile_req_v1 size must be 80 bytes");
 NM_INTEL_STATIC_ASSERT(sizeof(struct nm_intel_compiled_shader_v1) == 256U,

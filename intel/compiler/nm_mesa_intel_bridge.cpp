@@ -220,6 +220,59 @@ uint32_t compute_right_exec_mask(uint32_t simd_width, const uint32_t local_size[
     return (rem >= 32) ? 0xffffffffu : ((1u << rem) - 1u);
 }
 
+static bool debug_enabled() {
+    static const bool on = []() {
+        const char *v = std::getenv("NATIVEMETAL_INTEL_DEBUG");
+        return v && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
+static uint32_t mtl_data_type_to_nm_fc(uint32_t dt) {
+    switch (dt) {
+    case 3:  return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_FLOAT, 1u);
+    case 4:  return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_FLOAT, 2u);
+    case 5:  return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_FLOAT, 3u);
+    case 6:  return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_FLOAT, 4u);
+    case 16: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_HALF, 1u);
+    case 17: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_HALF, 2u);
+    case 18: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_HALF, 3u);
+    case 19: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_HALF, 4u);
+    case 29: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_INT32, 1u);
+    case 30: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_INT32, 2u);
+    case 31: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_INT32, 3u);
+    case 32: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_INT32, 4u);
+    case 33: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_UINT32, 1u);
+    case 34: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_UINT32, 2u);
+    case 35: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_UINT32, 3u);
+    case 36: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_UINT32, 4u);
+    case 37: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_INT16, 1u);
+    case 38: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_INT16, 2u);
+    case 39: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_INT16, 3u);
+    case 40: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_INT16, 4u);
+    case 41: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_UINT16, 1u);
+    case 42: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_UINT16, 2u);
+    case 43: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_UINT16, 3u);
+    case 44: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_UINT16, 4u);
+    case 45: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_INT8, 1u);
+    case 46: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_INT8, 2u);
+    case 47: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_INT8, 3u);
+    case 48: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_INT8, 4u);
+    case 49: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_UINT8, 1u);
+    case 50: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_UINT8, 2u);
+    case 51: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_UINT8, 3u);
+    case 52: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_UINT8, 4u);
+    case 53: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_BOOL, 1u);
+    case 54: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_BOOL, 2u);
+    case 55: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_BOOL, 3u);
+    case 56: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_BOOL, 4u);
+    case 103: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_INT64, 1u);
+    case 104: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_UINT64, 1u);
+    case 121: return nm::air::nm_air_fc_make_type(nm::air::NM_AIR_FC_BFLOAT, 1u);
+    default: return 0u;
+    }
+}
+
 } // namespace
 
 extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1(
@@ -378,9 +431,60 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
         lopts.rt_ift_use_remap_table = !mod_ifts.empty();
         lopts.rt_vft_use_remap_table = !mod_vfts.empty();
 
+        if ((req->flags & NM_INTEL_REQ_FLAG_HAS_EXT_PTR) != 0 && req->reserved0 != 0) {
+            const auto *ext = reinterpret_cast<const struct nm_intel_compile_ext_v1 *>(req->reserved0);
+            if (ext->struct_size < sizeof(struct nm_intel_compile_ext_v1)) {
+                ralloc_free(mem_ctx);
+                return NM_INTEL_ERR_INVALID_ARG;
+            }
+            if (ext->func_const_count > 0 && !ext->func_consts) {
+                ralloc_free(mem_ctx);
+                return NM_INTEL_ERR_INVALID_ARG;
+            }
+            for (uint32_t i = 0; i < ext->func_const_count; ++i) {
+                const struct nm_intel_func_const_v1 &in_fc = ext->func_consts[i];
+                if (!in_fc.data || in_fc.data_size == 0 || in_fc.data_size > sizeof(nm::air::NmAirFuncConstBinding::data))
+                    continue;
+                uint32_t resolved_idx = in_fc.index;
+                const nm::air::AirFuncConstMeta *meta_match = nullptr;
+                if (in_fc.name && in_fc.name[0] != '\0') {
+                    for (const auto &mfc : mod.func_constants) {
+                        if (mfc.user_name == in_fc.name) {
+                            resolved_idx = mfc.index;
+                            meta_match = &mfc;
+                            break;
+                        }
+                    }
+                    if (!meta_match)
+                        continue;
+                } else {
+                    for (const auto &mfc : mod.func_constants) {
+                        if (mfc.index == resolved_idx) {
+                            meta_match = &mfc;
+                            break;
+                        }
+                    }
+                }
+                nm::air::NmAirFuncConstBinding bind = {};
+                bind.index = resolved_idx;
+                bind.type = meta_match ? nm::air::encode_air_fc_type_str(meta_match->type_name)
+                                       : mtl_data_type_to_nm_fc(in_fc.data_type);
+                if (bind.type == 0u)
+                    bind.type = mtl_data_type_to_nm_fc(in_fc.data_type);
+                bind.size = in_fc.data_size;
+                std::memcpy(bind.data, in_fc.data, in_fc.data_size);
+                lopts.func_constants[resolved_idx] = bind;
+            }
+        }
+
         nm::air::NmAirNirOutput air_out = nm::air::lower_air_to_nir(copts, mod, *ep, lopts);
         if (air_out.status != nm::air::NM_AIR_OK || !air_out.nir ||
             air_out.meta.rt_uses_indirect_ift || air_out.meta.rt_uses_indirect_vft) {
+            if (debug_enabled()) {
+                std::fprintf(stderr, "[nm_intel] air_to_nir failed (%s): status=%d err=%s\n",
+                             req->entry_name ? req->entry_name : "<first>",
+                             static_cast<int>(air_out.status), air_out.error_detail.c_str());
+            }
             ralloc_free(mem_ctx);
             return NM_INTEL_ERR_NIR_LOWER;
         }
@@ -424,6 +528,10 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
                                             use_jay,
                                             stage == MESA_SHADER_COMPUTE ? &cs_dispatch : nullptr,
                                             lowered, lower_err)) {
+        if (debug_enabled()) {
+            std::fprintf(stderr, "[nm_intel] lower_air_nir_for_intel failed (%s): %s\n",
+                         req->entry_name ? req->entry_name : "<first>", lower_err.c_str());
+        }
         ralloc_free(mem_ctx);
         return NM_INTEL_ERR_NIR_LOWER;
     }
@@ -472,8 +580,25 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
     const intel_shader_bin *bin = nullptr;
     uint32_t backend_used = NM_INTEL_BACKEND_BRW;
 
+    bool use_jay_final = use_jay;
+    if (use_jay_final && stage == MESA_SHADER_COMPUTE) {
+        nir_function_impl *ep_impl = nir_shader_get_entrypoint(nir);
+        if (ep_impl) {
+            nir_foreach_block(block, ep_impl) {
+                nir_foreach_phi(phi, block) {
+                    if (phi->def.bit_size == 16) {
+                        use_jay_final = false;
+                        break;
+                    }
+                }
+                if (!use_jay_final)
+                    break;
+            }
+        }
+    }
+
     char *compile_err_str = nullptr;
-    if (use_jay) {
+    if (use_jay_final) {
         struct jay_compile_params jparams = {};
         jparams.mem_ctx = mem_ctx;
         jparams.nir = nir;

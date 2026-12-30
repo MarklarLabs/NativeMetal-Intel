@@ -1028,6 +1028,22 @@ bool lower_air_nir_for_intel(nir_shader *nir,
             ctx->info->uses_stage_table = true;
             return true;
         }
+        case nir_intrinsic_load_workgroup_size: {
+            if (mesa_shader_stage_is_mesh(b->shader->info.stage))
+                return false;
+            b->cursor = nir_before_instr(&intrin->instr);
+            nir_def *tbl_va = load_stage_table_va(b, ctx->devinfo);
+            nir_def *ls_va = nir_iadd_imm(b, tbl_va, NM_INTEL_STAGE_TABLE_DISPATCH_META_OFFSET + 24u);
+            nir_def *wg_sz = is_xe3_only(ctx->devinfo)
+                ? nir_load_global_constant(b, 3, 32, ls_va,
+                                           .access = static_cast<gl_access_qualifier>(
+                                               ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                                           .align_mul = 4)
+                : nir_load_global(b, 3, 32, ls_va, .align_mul = 4);
+            nir_def_replace(&intrin->def, wg_sz);
+            ctx->info->uses_stage_table = true;
+            return true;
+        }
         case nir_intrinsic_load_subgroup_id: {
             if (ctx->devinfo->verx10 >= 125)
                 return false;
@@ -1091,6 +1107,16 @@ bool lower_air_nir_for_intel(nir_shader *nir,
     };
     NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_driver_value_intr,
              nir_metadata_control_flow, &dv_ctx);
+
+    if (nir->info.stage == MESA_SHADER_COMPUTE && nir->info.workgroup_size_variable) {
+        nir_lower_idiv_options idiv_opts = {};
+        idiv_opts.allow_fp16 = false;
+        NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
+        NIR_PASS(_, nir, nir_opt_algebraic);
+        NIR_PASS(_, nir, nir_opt_dead_cf);
+        NIR_PASS(_, nir, nir_opt_dce);
+        nir_divergence_analysis(nir);
+    }
 
     NIR_PASS(_, nir, nir_opt_dce);
     NIR_PASS(_, nir, nir_opt_copy_prop);
