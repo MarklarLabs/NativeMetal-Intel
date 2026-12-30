@@ -175,6 +175,7 @@ int main(int argc, char **argv) {
     auto mtl4_bc = read_file(bc_dir + "/air_m3_ai_wmma_mtl4.bc");
     auto mesh_bc = read_file(bc_dir + "/air_m4a_mesh_tess_tile.bc");
     auto rt_bc = read_file(bc_dir + "/air_m4b_rt.bc");
+    auto bind_bc = read_file(bc_dir + "/air_binding_regressions.bc");
     check_cond(!e2e_bc.empty() && !simd_mat_bc.empty() &&
                !mtl4_bc.empty() && !mesh_bc.empty() && !rt_bc.empty(),
                "loaded all 5 AIR bitcode test fixtures");
@@ -478,6 +479,23 @@ int main(int argc, char **argv) {
         if (rc_m2 == NM_INTEL_OK && xe2_mesh) {
             verify_shader_basics(xe2_mesh, xe2_spec, NM_INTEL_BACKEND_BRW, "xe2_mesh_brw_unchanged");
             free_fn(xe2_mesh);
+        }
+    }
+
+    // 4e. Atomic RMW / cmpxchg write-access reflection promotion on read-only AIR metadata.
+    {
+        auto req = make_req(xe3_spec.pci_id, NM_INTEL_STAGE_COMPUTE, 0u, &bind_bc,
+                            "atomic_ro_meta_write_promote_kernel", 32u);
+        nm_intel_compiled_shader_v1 *s = nullptr;
+        int rc = compile_fn(&req, &s);
+        check_cond(rc == NM_INTEL_OK && s != nullptr,
+                   "Xe3/atomic_ro_meta_write_promote_kernel rc==OK", "rc=" + std::to_string(rc));
+        if (rc == NM_INTEL_OK && s) {
+            verify_shader_basics(s, xe3_spec, NM_INTEL_BACKEND_JAY, "atomic_ro_meta_write_promote_kernel");
+            check_cond((s->written_buffer_mask & 0x3u) == 0x3u,
+                       "Xe3/atomic_ro_meta_write_promote_kernel marks RMW+CAS slots writable",
+                       "written_buffer_mask=" + std::to_string(s->written_buffer_mask));
+            free_fn(s);
         }
     }
 
