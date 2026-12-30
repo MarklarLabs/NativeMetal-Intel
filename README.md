@@ -1,6 +1,6 @@
 # NativeMetal — Backend-Neutral Apple AIR-to-NIR Frontend
 
-`NativeMetal` provides an OS-agnostic, zero-`libLLVM`, zero-SPIR-V Apple Metal Library (`MTLB`), LLVM/AIR bitcode, and `AIR -> Mesa NIR` compiler frontend under [`air/`](air/), forked from [`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal) under `BSD-2-Clause-Patent`.
+`NativeMetal` provides a zero-`libLLVM`, zero-SPIR-V Apple Metal Library (`MTLB`), LLVM/AIR bitcode, and `AIR -> Mesa NIR` compiler frontend under [`air/`](air/), forked from [`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal) under `BSD-2-Clause-Patent`.
 
 ## Repository Topology
 

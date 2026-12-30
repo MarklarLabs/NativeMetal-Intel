@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, NativeMetal contributors
-// Unit tests for zero-LLVM C++20 AIR frontend (MTLB container, LLVM bitcode reader, AIR metadata).
+// Unit tests for zero-LLVM AIR frontend (MTLB container, LLVM bitcode reader, AIR metadata).
 
 #include "nm_air_metadata.h"
 #include "nm_air_module.h"
