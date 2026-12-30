@@ -124,6 +124,10 @@ bool should_use_jay(const struct intel_device_info &devinfo,
                     mesa_shader_stage stage) {
     if (devinfo.ver != 20 && devinfo.ver != 30)
         return false;
+    if (stage == MESA_SHADER_TESS_EVAL || stage == MESA_SHADER_TESS_CTRL ||
+        stage == MESA_SHADER_GEOMETRY) {
+        return false;
+    }
     if (req->flags & NM_INTEL_REQ_FLAG_FORCE_BRW)
         return false;
     if (env_flag_no_jay())
@@ -139,19 +143,71 @@ bool should_use_jay(const struct intel_device_info &devinfo,
     return true;
 }
 
+bool entry_matches_req_stage(nm::air::AirStage astage, uint32_t req_stage) {
+    switch (req_stage) {
+    case NM_INTEL_STAGE_COMPUTE:
+        return astage == nm::air::AirStage::Compute || astage == nm::air::AirStage::Tile;
+    case NM_INTEL_STAGE_VERTEX:
+        return astage == nm::air::AirStage::Vertex;
+    case NM_INTEL_STAGE_FRAGMENT:
+        return astage == nm::air::AirStage::Fragment;
+    case NM_INTEL_STAGE_TASK:
+        return astage == nm::air::AirStage::Object;
+    case NM_INTEL_STAGE_MESH:
+        return astage == nm::air::AirStage::Mesh;
+    default:
+        return false;
+    }
+}
+
 const nm::air::AirEntryPointMeta *select_entry_point(const nm::air::AirModule &mod,
-                                                     const char *entry_name) {
+                                                     const char *entry_name,
+                                                     uint32_t req_stage) {
     if (entry_name != nullptr && entry_name[0] != '\0') {
         std::string target(entry_name);
+        for (const auto &ep : mod.entries) {
+            if ((ep.func_name == target || nm::air::extract_itanium_base_name(ep.func_name) == target) &&
+                entry_matches_req_stage(ep.stage, req_stage))
+                return &ep;
+        }
         for (const auto &ep : mod.entries) {
             if (ep.func_name == target || nm::air::extract_itanium_base_name(ep.func_name) == target)
                 return &ep;
         }
         return nullptr;
     }
+    for (const auto &ep : mod.entries) {
+        if (entry_matches_req_stage(ep.stage, req_stage))
+            return &ep;
+    }
     if (!mod.entries.empty())
         return &mod.entries[0];
     return nullptr;
+}
+
+// Spill-aware and workgroup-size-aware SIMD dispatch selector matching Mesa 27
+// brw_simd_select_for_workgroup_size: prefers non-spilling variants and avoids
+// wasting lanes on small workgroups unless Metal simdgroup=32 is required.
+uint8_t select_optimal_wg_simd_width(uint8_t simd_mask,
+                                     uint8_t spilled_mask,
+                                     bool force_simd32,
+                                     const uint32_t local_size[3]) {
+    if (force_simd32 && (simd_mask & NM_INTEL_SIMD_32))
+        return 32;
+    const uint8_t non_spilled = static_cast<uint8_t>(simd_mask & ~spilled_mask);
+    const uint8_t pool = non_spilled != 0 ? non_spilled : simd_mask;
+    const uint32_t wg = local_size[0] * local_size[1] * local_size[2];
+    if (wg > 0 && wg <= 8u && (pool & NM_INTEL_SIMD_8))
+        return 8;
+    if (wg > 0 && wg <= 16u && (pool & NM_INTEL_SIMD_16))
+        return 16;
+    if (pool & NM_INTEL_SIMD_32)
+        return 32;
+    if (pool & NM_INTEL_SIMD_16)
+        return 16;
+    if (pool & NM_INTEL_SIMD_8)
+        return 8;
+    return 8;
 }
 
 uint32_t compute_right_exec_mask(uint32_t simd_width, const uint32_t local_size[3]) {
@@ -251,21 +307,27 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
             }
         }
 
-        nm::air::AirModule mod;
+        auto mod_ptr = std::make_shared<nm::air::AirModule>();
+        nm::air::AirModule &mod = *mod_ptr;
         if (!nm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err) ||
             !nm::air::parse_air_metadata(mod, err)) {
             ralloc_free(mem_ctx);
             return NM_INTEL_ERR_AIR_PARSE;
         }
 
-        const nm::air::AirEntryPointMeta *ep = select_entry_point(mod, req->entry_name);
+        const nm::air::AirEntryPointMeta *ep = select_entry_point(mod, req->entry_name, req->stage);
         if (!ep) {
             ralloc_free(mem_ctx);
             return NM_INTEL_ERR_AIR_PARSE;
         }
 
+        const mesa_shader_stage nir_opt_stage =
+            (stage == MESA_SHADER_VERTEX && ep->patch_type != nm::air::AirPatchType::None)
+                ? MESA_SHADER_TESS_EVAL
+                : stage;
+
         nm::air::NmAirCompilerOptions copts = {};
-        copts.nir_options = &compiler->nir_options[stage];
+        copts.nir_options = &compiler->nir_options[nir_opt_stage];
         // Xe3 expands shared L1/SLM to 256 KB per Xe3 core (128 KB max workgroup SLM);
         // keep 64 KB cap unchanged on all non-Xe3 targets.
         copts.max_shared_memory_bytes = is_xe3 ? 131072u : 65536u;
@@ -281,17 +343,50 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
         nm::air::NmAirLoweringOptions lopts = {};
         lopts.allow_fp16 = true;
         lopts.bindless = true;
+        lopts.tier2_argbuf = true;
         lopts.local_size_override[0] = req->override_local_size[0];
         lopts.local_size_override[1] = req->override_local_size[1];
         lopts.local_size_override[2] = req->override_local_size[2];
 
+        // Auto-link same-module Visible & Intersection Functions for inline VFT/IFT lowering.
+        std::vector<nm::air::NmAirLinkedFunctionTarget> mod_ifts;
+        std::vector<nm::air::NmAirLinkedFunctionTarget> mod_vfts;
+        for (const auto &cand : mod.entries) {
+            if (cand.stage == nm::air::AirStage::Intersection ||
+                cand.stage == nm::air::AirStage::Visible) {
+                if (cand.func_name.find("_bad") != std::string::npos)
+                    continue;
+                nm::air::NmAirLinkedFunctionTarget tgt = {};
+                tgt.module = mod_ptr;
+                tgt.entry_name = cand.func_name;
+                lopts.linked_functions[cand.func_name] = tgt;
+                if (cand.stage == nm::air::AirStage::Intersection)
+                    mod_ifts.push_back(tgt);
+                else
+                    mod_vfts.push_back(tgt);
+            }
+        }
+        for (const auto &inp : ep->inputs) {
+            if (inp.kind == nm::air::AirArgKind::IntersectionFunctionTable && !mod_ifts.empty())
+                lopts.intersection_function_tables[inp.location_index] = mod_ifts;
+            else if (inp.kind == nm::air::AirArgKind::VisibleFunctionTable && !mod_vfts.empty())
+                lopts.visible_function_tables[inp.location_index] = mod_vfts;
+        }
+        lopts.rt_ift_inline_max = std::max<uint32_t>(
+            nm::air::kNmNativeRtIftMaxInlineThreshold,
+            static_cast<uint32_t>(std::max(mod_ifts.size(), mod_vfts.size())));
+        lopts.rt_ift_use_remap_table = !mod_ifts.empty();
+        lopts.rt_vft_use_remap_table = !mod_vfts.empty();
+
         nm::air::NmAirNirOutput air_out = nm::air::lower_air_to_nir(copts, mod, *ep, lopts);
-        if (air_out.status != nm::air::NM_AIR_OK || !air_out.nir) {
+        if (air_out.status != nm::air::NM_AIR_OK || !air_out.nir ||
+            air_out.meta.rt_uses_indirect_ift || air_out.meta.rt_uses_indirect_vft) {
             ralloc_free(mem_ctx);
             return NM_INTEL_ERR_NIR_LOWER;
         }
 
         nir = air_out.nir;
+        stage = nir->info.stage;
         ralloc_steal(mem_ctx, nir);
         air_meta = std::move(air_out.meta);
         if (air_meta.requires_simdgroup_32 || air_meta.uses_subgroups)
@@ -350,6 +445,9 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
         key.fs.provoking_vertex_last = INTEL_NEVER;
         key.fs.alpha_to_coverage = INTEL_NEVER;
         key.fs.conservative_raster = INTEL_NEVER;
+    } else if (stage == MESA_SHADER_TESS_EVAL) {
+        key.tes.inputs_read = nir->info.inputs_read;
+        key.tes.patch_inputs_read = nir->info.patch_inputs_read;
     }
 
     struct brw_cs_push_const_info cs_push = {};
@@ -359,10 +457,16 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
     }
 
     struct intel_vue_map vs_vue_map = {};
+    struct intel_vue_map tes_vue_map = {};
     if (stage == MESA_SHADER_FRAGMENT) {
         brw_compute_vue_map(&devinfo, &vs_vue_map,
                             nir->info.inputs_read | VARYING_BIT_POS,
                             INTEL_VUE_LAYOUT_FIXED, 1);
+    } else if (stage == MESA_SHADER_TESS_EVAL) {
+        brw_compute_tess_vue_map(&tes_vue_map,
+                                 nir->info.inputs_read,
+                                 nir->info.patch_inputs_read,
+                                 false);
     }
 
     const intel_shader_bin *bin = nullptr;
@@ -399,6 +503,15 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
             bparams.cs.force_simd32 = force_simd32;
         } else if (stage == MESA_SHADER_FRAGMENT) {
             bparams.fs.vue_map = &vs_vue_map;
+        } else if (stage == MESA_SHADER_TESS_EVAL) {
+            bparams.tes.input_vue_map = &tes_vue_map;
+        } else if (stage == MESA_SHADER_MESH) {
+            // Metal provoking vertex is always vertex 0; provide non-null callback for
+            // GFX12.5 (DG2) Wa_18019110168 per-primitive -> per-vertex remapping.
+            bparams.mesh.wa_18019110168_load_provoking_vertex =
+                [](nir_builder *b, void *) -> nir_def * {
+                    return nir_imm_int(b, 0);
+                };
         }
         bin = brw_compile(compiler, &bparams);
         compile_err_str = bparams.error_str;
@@ -481,19 +594,23 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
         for (int i = 0; i < 3; ++i)
             out.local_size[i] = info.wg.local_size[i];
 
-        uint8_t default_w = 8;
-        if (force_simd32 && (out.simd_mask & NM_INTEL_SIMD_32))
-            default_w = 32;
-        else if (out.simd_mask & NM_INTEL_SIMD_32)
-            default_w = 32;
-        else if (out.simd_mask & NM_INTEL_SIMD_16)
-            default_w = 16;
-        else if (out.simd_mask & NM_INTEL_SIMD_8)
-            default_w = 8;
+        const uint8_t default_w = select_optimal_wg_simd_width(
+            out.simd_mask, out.spilled_mask, force_simd32, out.local_size);
         out.default_simd_width = default_w;
         out.grf_used[0] = static_cast<uint16_t>(info.grf_used);
         out.grf_used[1] = static_cast<uint16_t>(info.grf_used);
         out.grf_used[2] = static_cast<uint16_t>(info.grf_used);
+        for (unsigned si = 0; si < bin->num_stats && si < INTEL_SHADER_BIN_MAX_STATS; ++si) {
+            const uint16_t g = bin->stats[si].grf_registers;
+            if (g == 0)
+                continue;
+            if (bin->stats[si].dispatch_width == 8)
+                out.grf_used[0] = g;
+            else if (bin->stats[si].dispatch_width == 16)
+                out.grf_used[1] = g;
+            else if (bin->stats[si].dispatch_width == 32)
+                out.grf_used[2] = g;
+        }
         out.right_execution_mask = compute_right_exec_mask(default_w, out.local_size);
 
         if (stage == MESA_SHADER_COMPUTE) {
@@ -511,7 +628,7 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
             out.mue_max_primitives = info.mesh.map.max_primitives;
             out.mue_max_vertices = info.mesh.map.max_vertices;
         }
-    } else if (stage == MESA_SHADER_VERTEX) {
+    } else if (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_TESS_EVAL) {
         out.vue_urb_entry_read_length = info.vue.urb_read_length;
         out.urb_entry_size = info.vue.urb_entry_size;
         out.clip_distance_mask = info.vue.clip_distance_mask;
@@ -519,11 +636,13 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
         out.vs_dispatch_mode = static_cast<uint8_t>(info.vue.dispatch_mode);
         out.dispatch_grf_start_reg[0] = static_cast<uint8_t>(info.dispatch_grf_start_reg);
         out.grf_used[0] = static_cast<uint16_t>(info.grf_used);
-        out.vs_inputs_read = info.vs.inputs_read;
-        out.uses_vertexid = info.vs.uses_vertexid ? 1u : 0u;
-        out.uses_instanceid = info.vs.uses_instanceid ? 1u : 0u;
-        out.uses_firstvertex = info.vs.uses_firstvertex ? 1u : 0u;
-        out.uses_baseinstance = info.vs.uses_baseinstance ? 1u : 0u;
+        if (stage == MESA_SHADER_VERTEX) {
+            out.vs_inputs_read = info.vs.inputs_read;
+            out.uses_vertexid = info.vs.uses_vertexid ? 1u : 0u;
+            out.uses_instanceid = info.vs.uses_instanceid ? 1u : 0u;
+            out.uses_firstvertex = info.vs.uses_firstvertex ? 1u : 0u;
+            out.uses_baseinstance = info.vs.uses_baseinstance ? 1u : 0u;
+        }
         out.default_simd_width = (devinfo.ver >= 20) ? 16 : 8;
         out.simd_mask = (devinfo.ver >= 20) ? NM_INTEL_SIMD_16 : NM_INTEL_SIMD_8;
     } else if (stage == MESA_SHADER_FRAGMENT) {

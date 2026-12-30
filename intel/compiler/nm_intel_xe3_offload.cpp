@@ -361,12 +361,19 @@ bool xe3_lower_mtl4_cmat_and_fp8(nir_shader *nir,
         return changed;
 
     unsigned slm_stage_off = 0;
+    const unsigned per_sg_bytes = has_mixed_sign_int8_muladd ? 1024u : 512u;
+    unsigned max_subgroups = 1u;
     if (needs_slm_stage) {
         slm_stage_off = (nir->info.shared_size + 63u) & ~63u;
-        // Reserve 1024B in Xe3's 256 KB shared L1/SLM cache for register-to-tile staging.
-        if (slm_stage_off + 1024u > 131072u)
+        const unsigned wg_threads = nir->info.workgroup_size_variable
+            ? 1024u
+            : (std::max(1u, static_cast<unsigned>(nir->info.workgroup_size[0])) *
+               std::max(1u, static_cast<unsigned>(nir->info.workgroup_size[1])) *
+               std::max(1u, static_cast<unsigned>(nir->info.workgroup_size[2])));
+        max_subgroups = std::clamp((wg_threads + 31u) / 32u, 1u, 32u);
+        if (slm_stage_off + max_subgroups * per_sg_bytes > 131072u)
             return changed;
-        nir->info.shared_size = slm_stage_off + 1024u;
+        nir->info.shared_size = slm_stage_off + max_subgroups * per_sg_bytes;
     }
 
     auto find_adapted = [&](nir_src src, Xe3AdaptedCmat *&out) -> bool {
@@ -381,6 +388,13 @@ bool xe3_lower_mtl4_cmat_and_fp8(nir_shader *nir,
     };
 
     nir_builder b = nir_builder_create(impl);
+    auto sg_slm_base_off = [&]() -> nir_def * {
+        if (max_subgroups <= 1u)
+            return nir_imm_int(&b, slm_stage_off);
+        nir_def *sg = nir_umin(&b, nir_load_subgroup_id(&b), nir_imm_int(&b, max_subgroups - 1u));
+        return nir_iadd_imm(&b, nir_imul_imm(&b, sg, per_sg_bytes), slm_stage_off);
+    };
+
     nir_foreach_block(block, impl) {
         nir_foreach_instr_safe(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
@@ -400,6 +414,11 @@ bool xe3_lower_mtl4_cmat_and_fp8(nir_shader *nir,
                     elem_val = (dst->orig_desc.element_type == GLSL_TYPE_INT)
                                    ? nir_i2f32(&b, elem_val)
                                    : nir_u2f32(&b, elem_val);
+                } else if (dst->kind == Xe3CmatAdaptKind::Fp8ToFp16Dpas) {
+                    elem_val = dst->is_e5m2 ? xe3_dequant_e5m2_to_f16_bits(&b, elem_val)
+                                            : xe3_dequant_e4m3fn_to_f16_bits(&b, elem_val);
+                } else if (dst->kind == Xe3CmatAdaptKind::Int8ToFp16Dpas) {
+                    elem_val = dst->is_signed_int8 ? nir_i2f16(&b, elem_val) : nir_u2f16(&b, elem_val);
                 }
                 nir_cmat_construct(&b, &nir_build_deref_var(&b, dst->top_or_full)->def, elem_val);
                 if (dst->bot)
@@ -437,8 +456,8 @@ bool xe3_lower_mtl4_cmat_and_fp8(nir_shader *nir,
                     }
                 } else if (dst->kind == Xe3CmatAdaptKind::Fp8ToFp16Dpas ||
                            dst->kind == Xe3CmatAdaptKind::Int8ToFp16Dpas) {
-                    // 32 lanes each unpack & dequantize 8 bytes -> 16x16 FP16 tile in SLM, then cmat_load.
                     emit_subgroup_shared_barrier(&b);
+                    nir_def *sg_base = sg_slm_base_off();
                     nir_def *lane = nir_load_subgroup_invocation(&b);
                     nir_def *col = nir_iand_imm(&b, lane, 15);
                     nir_def *r_half = nir_ishl_imm(&b, nir_ushr_imm(&b, lane, 4), 3);
@@ -455,22 +474,22 @@ bool xe3_lower_mtl4_cmat_and_fp8(nir_shader *nir,
                         } else {
                             f16_bits = dst->is_signed_int8 ? nir_i2f16(&b, raw8) : nir_u2f16(&b, raw8);
                         }
-                        nir_def *dst_slm = nir_iadd_imm(
-                            &b, nir_ishl_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, row, 4), col), 1),
-                            slm_stage_off);
+                        nir_def *dst_slm = nir_iadd(
+                            &b, sg_base,
+                            nir_ishl_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, row, 4), col), 1));
                         nir_store_shared(&b, f16_bits, dst_slm, .write_mask = 1, .align_mul = 2);
                     }
                     emit_subgroup_shared_barrier(&b);
                     const glsl_type *f16_sc = glsl_float16_t_type();
                     nir_deref_instr *slm0 = nir_build_deref_cast(
-                        &b, nir_imm_int(&b, slm_stage_off), nir_var_mem_shared, f16_sc, 2);
+                        &b, sg_base, nir_var_mem_shared, f16_sc, 2);
                     if (dst->orig_desc.use == GLSL_CMAT_USE_B) {
                         nir_cmat_load(&b, &nir_build_deref_var(&b, dst->top_or_full)->def,
                                       &slm0->def, nir_imm_int(&b, 16),
                                       .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
                     } else {
                         nir_deref_instr *slm8 = nir_build_deref_cast(
-                            &b, nir_imm_int(&b, slm_stage_off + 256u), nir_var_mem_shared, f16_sc, 2);
+                            &b, nir_iadd_imm(&b, sg_base, 256u), nir_var_mem_shared, f16_sc, 2);
                         nir_cmat_load(&b, &nir_build_deref_var(&b, dst->top_or_full)->def,
                                       &slm0->def, nir_imm_int(&b, 16),
                                       .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
@@ -480,8 +499,8 @@ bool xe3_lower_mtl4_cmat_and_fp8(nir_shader *nir,
                     }
                     emit_subgroup_shared_barrier(&b);
                 } else if (dst->kind == Xe3CmatAdaptKind::Int8PadK32Dpas) {
-                    // Zero-pad 16x16 INT8/UINT8 along K=16..31 into 16x32 (USE_A) or 32x16 (USE_B) SLM tile.
                     emit_subgroup_shared_barrier(&b);
+                    nir_def *sg_base = sg_slm_base_off();
                     nir_def *lane = nir_load_subgroup_invocation(&b);
                     nir_def *col = nir_iand_imm(&b, lane, 15);
                     nir_def *r_half = nir_ishl_imm(&b, nir_ushr_imm(&b, lane, 4), 3);
@@ -493,11 +512,11 @@ bool xe3_lower_mtl4_cmat_and_fp8(nir_shader *nir,
                                                : nir_iadd(&b, nir_imul(&b, row, stride_bytes), col);
                         nir_def *raw8 = load_byte_from_deref(&b, ptr, src_off);
                         if (dst->orig_desc.use == GLSL_CMAT_USE_A) {
-                            nir_def *off_lo = nir_iadd_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, row, 5), col), slm_stage_off);
+                            nir_def *off_lo = nir_iadd(&b, sg_base, nir_iadd(&b, nir_ishl_imm(&b, row, 5), col));
                             nir_store_shared(&b, raw8, off_lo, .write_mask = 1, .align_mul = 1);
                             nir_store_shared(&b, zero8, nir_iadd_imm(&b, off_lo, 16), .write_mask = 1, .align_mul = 1);
                         } else {
-                            nir_def *off_lo = nir_iadd_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, row, 4), col), slm_stage_off);
+                            nir_def *off_lo = nir_iadd(&b, sg_base, nir_iadd(&b, nir_ishl_imm(&b, row, 4), col));
                             nir_store_shared(&b, raw8, off_lo, .write_mask = 1, .align_mul = 1);
                             nir_store_shared(&b, zero8, nir_iadd_imm(&b, off_lo, 256), .write_mask = 1, .align_mul = 1);
                         }
@@ -505,14 +524,14 @@ bool xe3_lower_mtl4_cmat_and_fp8(nir_shader *nir,
                     emit_subgroup_shared_barrier(&b);
                     const glsl_type *i8_sc = glsl_scalar_type(static_cast<enum glsl_base_type>(dst->orig_desc.element_type));
                     nir_deref_instr *slm0 = nir_build_deref_cast(
-                        &b, nir_imm_int(&b, slm_stage_off), nir_var_mem_shared, i8_sc, 1);
+                        &b, sg_base, nir_var_mem_shared, i8_sc, 1);
                     if (dst->orig_desc.use == GLSL_CMAT_USE_B) {
                         nir_cmat_load(&b, &nir_build_deref_var(&b, dst->top_or_full)->def,
                                       &slm0->def, nir_imm_int(&b, 16),
                                       .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
                     } else {
                         nir_deref_instr *slm8 = nir_build_deref_cast(
-                            &b, nir_imm_int(&b, slm_stage_off + 256u), nir_var_mem_shared, i8_sc, 1);
+                            &b, nir_iadd_imm(&b, sg_base, 256u), nir_var_mem_shared, i8_sc, 1);
                         nir_cmat_load(&b, &nir_build_deref_var(&b, dst->top_or_full)->def,
                                       &slm0->def, nir_imm_int(&b, 32),
                                       .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
@@ -522,8 +541,8 @@ bool xe3_lower_mtl4_cmat_and_fp8(nir_shader *nir,
                     }
                     emit_subgroup_shared_barrier(&b);
                 } else {
-                    // Mixed-sign int32 accumulator preload -> convert i32/u32 to exact FP32 accumulator.
                     emit_subgroup_shared_barrier(&b);
+                    nir_def *sg_base = sg_slm_base_off();
                     nir_def *lane = nir_load_subgroup_invocation(&b);
                     nir_def *col = nir_iand_imm(&b, lane, 15);
                     nir_def *r_half = nir_ishl_imm(&b, nir_ushr_imm(&b, lane, 4), 3);
@@ -538,17 +557,17 @@ bool xe3_lower_mtl4_cmat_and_fp8(nir_shader *nir,
                         nir_def *f32 = (dst->orig_desc.element_type == GLSL_TYPE_INT)
                                            ? nir_i2f32(&b, raw32)
                                            : nir_u2f32(&b, raw32);
-                        nir_def *dst_slm = nir_iadd_imm(
-                            &b, nir_ishl_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, row, 4), col), 2),
-                            slm_stage_off);
+                        nir_def *dst_slm = nir_iadd(
+                            &b, sg_base,
+                            nir_ishl_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, row, 4), col), 2));
                         nir_store_shared(&b, f32, dst_slm, .write_mask = 1, .align_mul = 4);
                     }
                     emit_subgroup_shared_barrier(&b);
                     const glsl_type *f32_sc = glsl_float_type();
                     nir_deref_instr *slm0 = nir_build_deref_cast(
-                        &b, nir_imm_int(&b, slm_stage_off), nir_var_mem_shared, f32_sc, 4);
+                        &b, sg_base, nir_var_mem_shared, f32_sc, 4);
                     nir_deref_instr *slm8 = nir_build_deref_cast(
-                        &b, nir_imm_int(&b, slm_stage_off + 512u), nir_var_mem_shared, f32_sc, 4);
+                        &b, nir_iadd_imm(&b, sg_base, 512u), nir_var_mem_shared, f32_sc, 4);
                     nir_cmat_load(&b, &nir_build_deref_var(&b, dst->top_or_full)->def,
                                   &slm0->def, nir_imm_int(&b, 16), .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
                     nir_cmat_load(&b, &nir_build_deref_var(&b, dst->bot)->def,
@@ -573,11 +592,12 @@ bool xe3_lower_mtl4_cmat_and_fp8(nir_shader *nir,
                     (src->orig_desc.element_type == GLSL_TYPE_INT ||
                      src->orig_desc.element_type == GLSL_TYPE_UINT)) {
                     emit_subgroup_shared_barrier(&b);
+                    nir_def *sg_base = sg_slm_base_off();
                     const glsl_type *f32_sc = glsl_float_type();
                     nir_deref_instr *slm0 = nir_build_deref_cast(
-                        &b, nir_imm_int(&b, slm_stage_off), nir_var_mem_shared, f32_sc, 4);
+                        &b, sg_base, nir_var_mem_shared, f32_sc, 4);
                     nir_deref_instr *slm8 = nir_build_deref_cast(
-                        &b, nir_imm_int(&b, slm_stage_off + 512u), nir_var_mem_shared, f32_sc, 4);
+                        &b, nir_iadd_imm(&b, sg_base, 512u), nir_var_mem_shared, f32_sc, 4);
                     nir_cmat_store(&b, &slm0->def, &nir_build_deref_var(&b, src->top_or_full)->def,
                                    nir_imm_int(&b, 16), .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
                     nir_cmat_store(&b, &slm8->def, &nir_build_deref_var(&b, src->bot)->def,
@@ -588,9 +608,9 @@ bool xe3_lower_mtl4_cmat_and_fp8(nir_shader *nir,
                     nir_def *r_half = nir_ishl_imm(&b, nir_ushr_imm(&b, lane, 4), 3);
                     for (unsigned i = 0; i < 8; ++i) {
                         nir_def *row = nir_iadd_imm(&b, r_half, i);
-                        nir_def *src_slm = nir_iadd_imm(
-                            &b, nir_ishl_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, row, 4), col), 2),
-                            slm_stage_off);
+                        nir_def *src_slm = nir_iadd(
+                            &b, sg_base,
+                            nir_ishl_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, row, 4), col), 2));
                         nir_def *f32 = nir_load_shared(&b, 1, 32, src_slm, .align_mul = 4);
                         nir_def *i32 = (src->orig_desc.element_type == GLSL_TYPE_INT)
                                            ? nir_f2i32(&b, f32)
@@ -674,6 +694,88 @@ bool xe3_lower_mtl4_cmat_and_fp8(nir_shader *nir,
                 changed = true;
                 break;
             }
+            case nir_intrinsic_cmat_extract: {
+                Xe3AdaptedCmat *src = nullptr;
+                if (!find_adapted(intr->src[0], src))
+                    break;
+                nir_def *idx32 = nir_u2u32(&b, intr->src[1].ssa);
+                const unsigned elem_bs = glsl_base_type_get_bit_size(
+                    static_cast<enum glsl_base_type>(
+                        glsl_get_cmat_description(src->top_or_full->type)->element_type));
+                nir_def *res = nullptr;
+                if (src->bot) {
+                    nir_def *v_top = nir_cmat_extract(
+                        &b, elem_bs, &nir_build_deref_var(&b, src->top_or_full)->def,
+                        nir_umin(&b, idx32, nir_imm_int(&b, 3)));
+                    nir_def *v_bot = nir_cmat_extract(
+                        &b, elem_bs, &nir_build_deref_var(&b, src->bot)->def,
+                        nir_imax(&b, nir_iadd_imm(&b, idx32, -4), nir_imm_int(&b, 0)));
+                    res = nir_bcsel(&b, nir_ult_imm(&b, idx32, 4), v_top, v_bot);
+                } else {
+                    res = nir_cmat_extract(
+                        &b, elem_bs, &nir_build_deref_var(&b, src->top_or_full)->def, idx32);
+                }
+                if (has_mixed_sign_int8_muladd &&
+                    (src->orig_desc.element_type == GLSL_TYPE_INT ||
+                     src->orig_desc.element_type == GLSL_TYPE_UINT)) {
+                    res = (src->orig_desc.element_type == GLSL_TYPE_INT)
+                              ? nir_f2i32(&b, res)
+                              : nir_f2u32(&b, res);
+                } else if (res->bit_size != intr->def.bit_size) {
+                    if (src->kind == Xe3CmatAdaptKind::Int8ToFp16Dpas) {
+                        res = src->is_signed_int8 ? nir_i2i8(&b, nir_f2i32(&b, res))
+                                                  : nir_u2u8(&b, nir_f2u32(&b, res));
+                    } else {
+                        res = nir_u2uN(&b, res, intr->def.bit_size);
+                    }
+                }
+                nir_def_replace(&intr->def, res);
+                changed = true;
+                break;
+            }
+            case nir_intrinsic_cmat_insert: {
+                Xe3AdaptedCmat *dst = nullptr, *src = nullptr;
+                if (!find_adapted(intr->src[0], dst) || !find_adapted(intr->src[2], src))
+                    break;
+                nir_def *val = intr->src[1].ssa;
+                nir_def *idx32 = nir_u2u32(&b, intr->src[3].ssa);
+                if (has_mixed_sign_int8_muladd &&
+                    (dst->orig_desc.element_type == GLSL_TYPE_INT ||
+                     dst->orig_desc.element_type == GLSL_TYPE_UINT)) {
+                    val = (dst->orig_desc.element_type == GLSL_TYPE_INT)
+                              ? nir_i2f32(&b, val)
+                              : nir_u2f32(&b, val);
+                } else if (dst->kind == Xe3CmatAdaptKind::Fp8ToFp16Dpas) {
+                    val = dst->is_e5m2 ? xe3_dequant_e5m2_to_f16_bits(&b, val)
+                                       : xe3_dequant_e4m3fn_to_f16_bits(&b, val);
+                } else if (dst->kind == Xe3CmatAdaptKind::Int8ToFp16Dpas) {
+                    val = dst->is_signed_int8 ? nir_i2f16(&b, val) : nir_u2f16(&b, val);
+                }
+                if (dst->bot && src->bot) {
+                    nir_if *if_top = nir_push_if(&b, nir_ult_imm(&b, idx32, 4));
+                    nir_cmat_insert(&b, &nir_build_deref_var(&b, dst->top_or_full)->def, val,
+                                    &nir_build_deref_var(&b, src->top_or_full)->def, idx32);
+                    if (dst->bot != src->bot) {
+                        nir_cmat_copy(&b, &nir_build_deref_var(&b, dst->bot)->def,
+                                      &nir_build_deref_var(&b, src->bot)->def);
+                    }
+                    nir_push_else(&b, if_top);
+                    if (dst->top_or_full != src->top_or_full) {
+                        nir_cmat_copy(&b, &nir_build_deref_var(&b, dst->top_or_full)->def,
+                                      &nir_build_deref_var(&b, src->top_or_full)->def);
+                    }
+                    nir_cmat_insert(&b, &nir_build_deref_var(&b, dst->bot)->def, val,
+                                    &nir_build_deref_var(&b, src->bot)->def,
+                                    nir_iadd_imm(&b, idx32, -4));
+                    nir_pop_if(&b, if_top);
+                } else {
+                    nir_cmat_insert(&b, &nir_build_deref_var(&b, dst->top_or_full)->def, val,
+                                    &nir_build_deref_var(&b, src->top_or_full)->def, idx32);
+                }
+                nir_instr_remove(instr);
+                changed = true;
+                break;
+            }
             default:
                 break;
             }
@@ -735,6 +837,15 @@ bool xe3_lower_hardware_ray_queries(nir_shader *nir,
 
     if (exec_list_length(&nir->functions) > 1) {
         NIR_PASS(_, nir, nir_inline_functions);
+        impl = nir_shader_get_entrypoint(nir);
+        if (impl) {
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type == nir_instr_type_call)
+                        return false;
+                }
+            }
+        }
         nir_remove_non_entrypoints(nir);
     }
 
@@ -747,6 +858,42 @@ bool xe3_lower_hardware_ray_queries(nir_shader *nir,
     nir_foreach_function_temp_variable(var, impl) {
         if (var->data.ray_query)
             ++rq_vars;
+    }
+
+    // Intel Xe3 RTU hardware BVH flattens multi-level instancing into 1-level TLAS->BLAS
+    // leaves; lower intersection_instance_level to 1 on active hit (0 on committed miss)
+    // before Mesa's brw_nir_lower_ray_queries switch.
+    {
+        nir_builder b = nir_builder_create(impl);
+        bool rq_lvl_progress = false;
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic)
+                    continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic != nir_intrinsic_rq_load ||
+                    nir_intrinsic_ray_query_value(intr) !=
+                        nir_ray_query_value_intersection_instance_level)
+                    continue;
+                b.cursor = nir_before_instr(instr);
+                nir_def *lvl = nullptr;
+                if (nir_intrinsic_committed(intr)) {
+                    nir_def *ht = nir_rq_load(
+                        &b, 1, 32, intr->src[0].ssa,
+                        .committed = true,
+                        .ray_query_value = nir_ray_query_value_intersection_type);
+                    lvl = nir_b2i32(&b, nir_ine_imm(&b, ht, 0));
+                } else {
+                    lvl = nir_imm_int(&b, 1);
+                }
+                if (intr->def.bit_size != 32)
+                    lvl = nir_u2uN(&b, lvl, intr->def.bit_size);
+                nir_def_replace(&intr->def, lvl);
+                rq_lvl_progress = true;
+            }
+        }
+        if (rq_lvl_progress)
+            nir_progress(true, impl, nir_metadata_control_flow);
     }
 
     NIR_PASS(_, nir, nir_opt_ray_queries);

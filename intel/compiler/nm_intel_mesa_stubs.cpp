@@ -27,7 +27,10 @@ unsigned intel_register_blocks(const struct intel_device_info *devinfo, unsigned
     if (INTEL_DEBUG(DEBUG_NO_VRT))
         return (128 / 32) - 1;
     const unsigned hw_blocks = nm_intel_register_blocks_bits(devinfo);
-    const unsigned n_bit = 1u << (DIV_ROUND_UP(grf_used, 32) - 1);
+    const unsigned shift = grf_used > 0 ? (DIV_ROUND_UP(grf_used, 32) - 1) : 0;
+    if (shift >= 32)
+        return util_last_bit(hw_blocks) - 1;
+    const unsigned n_bit = 1u << shift;
     const unsigned usable = hw_blocks & ~(n_bit - 1);
     return (usable ? ffs(usable) : util_last_bit(hw_blocks)) - 1;
 }
