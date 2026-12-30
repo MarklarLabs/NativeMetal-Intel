@@ -603,12 +603,24 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
     // Adreno TPL1 natively fills missing G/B channels with 0 on in-bounds R*/RG* fetches while
     // keeping Y/Z untouched for border-color sampling, and forces SWIZ_W = A6XX_TEX_ONE on all
     // non-alpha formats (R*, RG*, RG11B10_FLOAT, Depth/Stencil) while leaving A8_UNORM (native
-    // FMT6_A8_UNORM) and RGBA/BGRA/YCbCr at (X, Y, Z, W).
+    // FMT6_A8_UNORM) and RGBA/BGRA at (X, Y, Z, W).
+    // Bi-planar YCbCr formats (NV12/P010) use {Z, X, Y, W} per fd6_view.cc:46-68.
     base[0] = A6XX_TEX_X;
     base[1] = A6XX_TEX_Y;
     base[2] = A6XX_TEX_Z;
     base[3] = A6XX_TEX_W;
     switch (fmt) {
+        case NM_FMT_YCBCR_420V:
+        case NM_FMT_YCBCR_420F:
+        case NM_FMT_YCBCR_P010:
+            // Mesa 85fda3b36405 fdl6_format_swiz() (fd6_view.cc:46-68):
+            // Adreno TPL1 2-plane YCbCr returns (Cb, Y, Cr, 1); swizzle {Z, X, Y, W} yields
+            // (Cr, Y, Cb, 1) matching Vulkan VK_FORMAT_G8_B8R8_2PLANE_420_UNORM.
+            base[0] = A6XX_TEX_Z;
+            base[1] = A6XX_TEX_X;
+            base[2] = A6XX_TEX_Y;
+            base[3] = A6XX_TEX_W;
+            return;
         case NM_FMT_R8_UNORM:
         case NM_FMT_R8_UNORM_SRGB:
         case NM_FMT_R8_SNORM:
@@ -1400,6 +1412,28 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
                 A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_LOGH(ubwc.flag_logh);
         }
     }
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
+    if (!out_dwords) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
+    // Match Mesa Turnip tu_null_descriptor for A6xx/A7xx: legal FMT6_8_8_8_8_UNORM +
+    // TILE6_LINEAR + A6XX_TEX_BUFFER with WIDTH=0/HEIGHT=0/BASE=0 and all-ZERO swizzle
+    // so sam/isam/resinfo on nil/unbound Tier-2 texture slots returns (0,0,0,0) with
+    // zero memory accesses and never feeds FMT6_NONE (0) into TPL1.
+    out_dwords[0] =
+        A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_LINEAR) |
+        A6XX_TEX_MEMOBJ_0_SWAP(WZYX) |
+        A6XX_TEX_MEMOBJ_0_FMT(FMT6_8_8_8_8_UNORM) |
+        A6XX_TEX_MEMOBJ_0_MIPLVLS(0) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_X(A6XX_TEX_ZERO) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_ZERO) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_ZERO) |
+        A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_ZERO);
+    out_dwords[2] = A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER);
     return NM_EMIT_OK;
 }
 

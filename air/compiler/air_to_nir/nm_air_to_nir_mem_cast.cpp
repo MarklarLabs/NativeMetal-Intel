@@ -2304,6 +2304,11 @@ bool AirToNirLowerer::lower_atomic_rmw(const PointerRef &ptr, nir_atomic_op aop,
         if (ptr.kind != PtrKind::DeviceBuffer) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "atomic RMW on non-device/non-threadgroup pointer");
         }
+        for (auto &b : meta_.bindings) {
+            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.desc_slot == ptr.desc_slot) {
+                b.access |= NM_AIR_ACCESS_WRITE;
+            }
+        }
         nir_def *buf = opts_.bindless ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                       : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
         struct _nir_ssbo_atomic_indices idx{};
@@ -2368,6 +2373,11 @@ bool AirToNirLowerer::lower_atomic_cmpxchg(const PointerRef &ptr, nir_def *cmp, 
         }
         if (ptr.kind != PtrKind::DeviceBuffer) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "atomic cmpxchg on non-device/non-threadgroup pointer");
+        }
+        for (auto &b : meta_.bindings) {
+            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.desc_slot == ptr.desc_slot) {
+                b.access |= NM_AIR_ACCESS_WRITE;
+            }
         }
         nir_def *buf = opts_.bindless ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                       : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));

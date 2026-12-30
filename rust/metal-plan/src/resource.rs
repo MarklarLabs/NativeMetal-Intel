@@ -208,6 +208,10 @@ pub struct ManagedResource {
     pub aliasable: bool,
     /// Explicit per-mip / per-slice UBWC 4.0 addresses for multi-mip (`TILE_ALL`) textures & views.
     pub explicit_ubwc: Option<ExplicitUbwcMeta>,
+    /// Logical byte size requested by the latest `redescribe_live_for_reuse()` call (0 = full BO).
+    /// Allows size-bucketed `NO_CPU_MAP` UBWC 4.0 BOs (larger physical BOs reused for smaller
+    /// transient resize targets) to keep exact single-slice `ubwc_flag_init_target` geometry.
+    pub logical_size_bytes: u64,
     /// True for newly sub-allocated `MTLHeap` UBWC_4 textures whose flag plane has not yet been
     /// initialized on the GPU (or safely on an idle CPU heap).
     pub needs_ubwc_flag_init: bool,
@@ -317,17 +321,18 @@ impl BindlessDescriptorPool {
 /// Stores live `(token, access_mask)` pairs in a dense `Vec` paired with a `(id, gen) -> idx`
 /// `FxHashMap` so `iter()` is always O(live_len) contiguous L1-cached memory instead of scanning
 /// sparse/pooled hashbrown control buckets across every commit/retire loop.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct ResourceLeaseSet {
     entries: Vec<(NmResourceToken, u32)>,
     index: FxHashMap<(u64, u32), u32>,
     tx_active: bool,
     tx_entry_start: usize,
     tx_undo: Vec<(u32, u32)>,
-    /// Direct-mapped 16-slot `(key, mask)` fast cache avoiding `FxHashMap` probes on repeated
-    /// vertex/constant/texture buffer bindings across draws (handles up to 16 active buffers in O(1)).
+    /// Direct-mapped 256-slot `(key, mask)` fast cache avoiding `FxHashMap` probes on repeated
+    /// vertex/constant/texture buffer bindings across draws (fits in 4 KiB L1D and handles
+    /// WindowServer's 400+ active leases with minimal collisions).
     /// Cleared on `clear()` and `rollback_tx()` so rolled-back entries can never hit.
-    recent: [((u64, u32), u32); 16],
+    recent: [((u64, u32), u32); 256],
     /// True once any lease with `ACCESS_WRITE` was inserted since the last `clear()`.
     has_any_write: bool,
     /// 512-bit Bloom summary of written `token.id`s in this lease set (cleared on `clear()`).
@@ -342,6 +347,24 @@ pub struct ResourceLeaseSet {
     global_import_filter: Option<Arc<AtomicBloom128K>>,
 }
 
+impl Default for ResourceLeaseSet {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: FxHashMap::default(),
+            tx_active: false,
+            tx_entry_start: 0,
+            tx_undo: Vec::new(),
+            recent: [((0, 0), 0); 256],
+            has_any_write: false,
+            write_bloom: [0u64; 8],
+            global_write_filter: None,
+            may_contain_imported: false,
+            global_import_filter: None,
+        }
+    }
+}
+
 impl ResourceLeaseSet {
     pub fn with_capacity(lease_cap: usize, undo_cap: usize) -> Self {
         Self {
@@ -350,7 +373,7 @@ impl ResourceLeaseSet {
             tx_active: false,
             tx_entry_start: 0,
             tx_undo: Vec::with_capacity(undo_cap),
-            recent: [((0, 0), 0); 16],
+            recent: [((0, 0), 0); 256],
             has_any_write: false,
             write_bloom: [0u64; 8],
             global_write_filter: None,
@@ -426,7 +449,7 @@ impl ResourceLeaseSet {
 
     #[inline(always)]
     fn recent_slot(key: (u64, u32)) -> usize {
-        ((key.0 ^ (key.0 >> 4)) as usize) & 15
+        ((key.0 ^ (key.0 >> 8)) as usize) & 255
     }
 
     #[inline(always)]
@@ -561,7 +584,7 @@ impl ResourceLeaseSet {
         if other_may_imp {
             self.may_contain_imported = true;
         }
-        self.recent = [((0, 0), 0); 16];
+        self.recent = [((0, 0), 0); 256];
         other.clear();
     }
 
@@ -623,7 +646,7 @@ impl ResourceLeaseSet {
         self.tx_active = false;
         self.tx_entry_start = 0;
         self.tx_undo.clear();
-        self.recent = [((0, 0), 0); 16];
+        self.recent = [((0, 0), 0); 256];
         self.has_any_write = false;
         self.write_bloom = [0u64; 8];
         self.may_contain_imported = false;
@@ -643,7 +666,7 @@ impl ResourceLeaseSet {
 
     pub fn rollback_tx(&mut self) {
         self.tx_active = false;
-        self.recent = [((0, 0), 0); 16];
+        self.recent = [((0, 0), 0); 256];
         while self.entries.len() > self.tx_entry_start {
             if let Some((tok, _)) = self.entries.pop() {
                 self.index.remove(&(tok.id, tok.generation));
@@ -698,6 +721,7 @@ pub struct ResourceRegistry {
     retired_total: u64,
     owned_resident_bytes: u64,
     pending_ubwc_flag_inits: crate::FxHashSet<u64>,
+    heap_subresources: FxHashMap<u64, Vec<u64>>,
 }
 
 impl ResourceRegistry {
@@ -715,7 +739,24 @@ impl ResourceRegistry {
             retired_total: 0,
             owned_resident_bytes: 0,
             pending_ubwc_flag_inits: crate::FxHashSet::default(),
+            heap_subresources: FxHashMap::default(),
         }
+    }
+
+    #[inline]
+    fn untrack_removed_resource(&mut self, removed: &ManagedResource) {
+        let id = removed.descriptor.token.id;
+        if let Some(hr) = removed.effective_heap_range {
+            if let Some(list) = self.heap_subresources.get_mut(&hr.heap_token.id) {
+                if let Some(pos) = list.iter().position(|&x| x == id) {
+                    list.swap_remove(pos);
+                }
+                if list.is_empty() {
+                    self.heap_subresources.remove(&hr.heap_token.id);
+                }
+            }
+        }
+        self.heap_subresources.remove(&id);
     }
 
     #[inline]
@@ -900,9 +941,16 @@ impl ResourceRegistry {
                 alias_domain,
                 aliasable: false,
                 explicit_ubwc: None,
+                logical_size_bytes: 0,
                 needs_ubwc_flag_init: false,
             },
         );
+        if let Some(hr) = effective_heap_range {
+            self.heap_subresources
+                .entry(hr.heap_token.id)
+                .or_default()
+                .push(token.id);
+        }
         Ok(token)
     }
 
@@ -977,19 +1025,26 @@ impl ResourceRegistry {
                 }
             }
             let (samples, u) = matched?;
+            let eff_size = if res.logical_size_bytes > 0
+                && res.logical_size_bytes <= desc.gpu_addr.size_bytes
+            {
+                res.logical_size_bytes
+            } else {
+                desc.gpu_addr.size_bytes
+            };
             let nlayers = if samples == 1
                 && u.total_bo_bytes > 0
-                && desc.gpu_addr.size_bytes > u.total_bo_bytes
-                && desc.gpu_addr.size_bytes % u.total_bo_bytes == 0
+                && eff_size > u.total_bo_bytes
+                && eff_size % u.total_bo_bytes == 0
             {
-                (desc.gpu_addr.size_bytes / u.total_bo_bytes).min(2048)
+                (eff_size / u.total_bo_bytes).min(2048)
             } else {
                 1u64
             };
             let flag_bytes = u64::from(u.flag_layer_size).saturating_mul(nlayers);
             if desc.gpu_addr.va == 0
                 || flag_bytes == 0
-                || flag_bytes > desc.gpu_addr.size_bytes
+                || flag_bytes > eff_size
             {
                 return None;
             }
@@ -1000,7 +1055,7 @@ impl ResourceRegistry {
                     || x == native_metal_schema::PixelFormat::Stencil8 as u16
                     || x == native_metal_schema::PixelFormat::Depth32FloatStencil8 as u16
             );
-            let is_single_slice = samples == 1 && desc.gpu_addr.size_bytes == u.total_bo_bytes;
+            let is_single_slice = samples == 1 && eff_size == u.total_bo_bytes;
             let can_clear = is_single_slice
                 && !is_depth
                 && desc.pixel_format != native_metal_schema::PixelFormat::Rgb9E5Float as u16
@@ -1096,13 +1151,18 @@ impl ResourceRegistry {
         entry.descriptor.width = width;
         entry.descriptor.height = height;
         entry.descriptor.stride_bytes = stride_bytes;
+        entry.logical_size_bytes = min_size_bytes;
+        entry.explicit_ubwc = None;
         if layout == ImageLayout::Ubwc4 {
             entry.descriptor.visibility.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
             entry.descriptor.visibility.capability_flags &= !visibility_flags::SCANOUT_COMPATIBLE;
         } else {
             entry.descriptor.visibility.capability_flags &= !visibility_flags::UBWC_APPROVED_BY_BACKEND;
         }
-        Ok((entry.descriptor.gpu_addr.va, entry.descriptor.gpu_addr.size_bytes))
+        let va = entry.descriptor.gpu_addr.va;
+        let phys_size = entry.descriptor.gpu_addr.size_bytes;
+        self.set_needs_ubwc_flag_init(token.id, false);
+        Ok((va, phys_size))
     }
 
     pub fn create_heap_subresource(
@@ -1202,14 +1262,19 @@ impl ResourceRegistry {
         offset: u64,
         size: u64,
     ) -> bool {
+        let Some(sub_ids) = self.heap_subresources.get(&heap_token.id) else {
+            return false;
+        };
         let query = HeapSubRange {
             heap_token,
             offset,
             size,
         };
-        self.resources.values().any(|r| {
-            r.effective_heap_range
-                .is_some_and(|hr| hr.heap_token == heap_token && hr.overlaps(&query))
+        sub_ids.iter().any(|id| {
+            self.resources.get(id).is_some_and(|r| {
+                r.effective_heap_range
+                    .is_some_and(|hr| hr.heap_token == heap_token && hr.overlaps(&query))
+            })
         })
     }
 
@@ -1454,7 +1519,6 @@ impl ResourceRegistry {
                         let idx = resources.len() as u32;
                         resources.push(desc);
                         let dom = res.alias_domain;
-                        hazards.seed_alias_domain(reg_id, epoch, token, dom);
                         if let Some(m) = meta.as_deref_mut() {
                             if matches!(dom, AliasDomain::HeapUnrangedChild { .. })
                                 || matches!(dom, AliasDomain::HeapRange(r) if r.size == 0)
@@ -1465,7 +1529,6 @@ impl ResourceRegistry {
                                 | if res.can_alias_buf() { 0x80u8 } else { 0u8 };
                             m.alias_domains.push(dom);
                             m.flags_hints.push(fh);
-                            m.descriptors.push(desc);
                             m.index_by_tok.insert((token.id, token.generation), idx);
                             if let Some(ubwc) = res.explicit_ubwc {
                                 m.explicit_ubwc.insert(token.id, ubwc);
@@ -1477,6 +1540,7 @@ impl ResourceRegistry {
                                 m.written_view_roots.push((token.id, res.root_token));
                             }
                         } else {
+                            hazards.seed_alias_domain(reg_id, epoch, token, dom);
                             res_index_by_id.insert((token.id, token.generation), idx);
                         }
                         let needs_clean = (desc.visibility.capability_flags
@@ -1569,10 +1633,8 @@ impl ResourceRegistry {
                                     | if owner_res.can_alias_buf() { 0x80u8 } else { 0u8 };
                                 let oidx = resources.len() as u32;
                                 resources.push(odesc);
-                                hazards.seed_alias_domain(reg_id, epoch, tgt.owner_token, odom);
                                 m.alias_domains.push(odom);
                                 m.flags_hints.push(ofh);
-                                m.descriptors.push(odesc);
                                 m.index_by_tok
                                     .insert((tgt.owner_token.id, tgt.owner_token.generation), oidx);
                                 if let Some(ubwc) = owner_res.explicit_ubwc {
@@ -1747,6 +1809,7 @@ impl ResourceRegistry {
             if should_remove {
                 self.pending_ubwc_flag_inits.remove(&token.id);
                 if let Some(removed) = self.resources.remove(&token.id) {
+                    self.untrack_removed_resource(&removed);
                     self.domain_epoch = self.domain_epoch.wrapping_add(1);
                     if Self::charges_owned_quota(
                         &removed.descriptor,
@@ -1795,6 +1858,7 @@ impl ResourceRegistry {
             entry.state = ResourceLifecycleState::Destroyed;
             self.pending_ubwc_flag_inits.remove(&token.id);
             if let Some(removed) = self.resources.remove(&token.id) {
+                self.untrack_removed_resource(&removed);
                 self.domain_epoch = self.domain_epoch.wrapping_add(1);
                 if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                     self.owned_resident_bytes = self
@@ -1844,6 +1908,7 @@ impl ResourceRegistry {
             if should_remove {
                 self.pending_ubwc_flag_inits.remove(&token.id);
                 if let Some(removed) = self.resources.remove(&token.id) {
+                    self.untrack_removed_resource(&removed);
                     self.domain_epoch = self.domain_epoch.wrapping_add(1);
                     if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                         self.owned_resident_bytes = self
@@ -1891,6 +1956,7 @@ impl ResourceRegistry {
         for id in to_remove {
             self.pending_ubwc_flag_inits.remove(&id);
             if let Some(removed) = self.resources.remove(&id) {
+                self.untrack_removed_resource(&removed);
                 self.domain_epoch = self.domain_epoch.wrapping_add(1);
                 if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                     self.owned_resident_bytes = self
@@ -2096,7 +2162,6 @@ pub struct ResolvedBatchMeta {
     pub alias_domains: Vec<AliasDomain>,
     /// Bits 0..=5: `barrier_hints`; bit 7 (`0x80`): `can_alias_buf`.
     pub flags_hints: Vec<u8>,
-    pub descriptors: Vec<NmResourceDescriptor>,
     pub index_by_tok: FxHashMap<(u64, u32), u32>,
     pub explicit_ubwc: FxHashMap<u64, ExplicitUbwcMeta>,
     pub ubwc_flag_init: FxHashMap<u64, UbwcFlagInitTarget>,
@@ -2109,7 +2174,6 @@ impl ResolvedBatchMeta {
         self.can_unlock = false;
         self.alias_domains.clear();
         self.flags_hints.clear();
-        self.descriptors.clear();
         if !self.index_by_tok.is_empty() {
             self.index_by_tok.clear();
         }
@@ -2123,7 +2187,6 @@ impl ResolvedBatchMeta {
         if self.alias_domains.capacity() > 8192 {
             self.alias_domains.shrink_to(2048);
             self.flags_hints.shrink_to(2048);
-            self.descriptors.shrink_to(2048);
         }
         if self.written_view_roots.capacity() > 2048 {
             self.written_view_roots.shrink_to(256);
@@ -2138,11 +2201,9 @@ impl ResolvedBatchMeta {
         self.can_unlock = true;
         self.alias_domains.clear();
         self.flags_hints.clear();
-        self.descriptors.clear();
         if self.alias_domains.capacity() < est_res {
             self.alias_domains.reserve(est_res);
             self.flags_hints.reserve(est_res);
-            self.descriptors.reserve(est_res);
         }
         if !self.index_by_tok.is_empty() {
             self.index_by_tok.clear();
@@ -2166,12 +2227,13 @@ impl ResolvedBatchMeta {
 }
 
 /// Read-only view over either the live `ResourceRegistry` (locked) or a pinned per-batch
-/// `ResolvedBatchMeta` snapshot (unlocked). `Snap` is only used when `meta.can_unlock == true`
-/// (no `HeapUnrangedChild` and no zero-size `HeapRange`), so ancestor walks are unreachable.
+/// `ResolvedBatchMeta` snapshot + borrowed `vecs.resources` slice (unlocked, zero descriptor copy).
+/// `Snap` is only used when `meta.can_unlock == true` (no `HeapUnrangedChild` and no zero-size
+/// `HeapRange`), so ancestor walks are unreachable.
 #[derive(Clone, Copy)]
 pub enum RegistryView<'a> {
     Live(&'a ResourceRegistry),
-    Snap(&'a ResolvedBatchMeta),
+    Snap(&'a ResolvedBatchMeta, &'a [NmResourceDescriptor]),
 }
 
 impl<'a> RegistryView<'a> {
@@ -2179,7 +2241,7 @@ impl<'a> RegistryView<'a> {
     pub fn address_space_generation(self) -> u64 {
         match self {
             Self::Live(r) => r.address_space_generation(),
-            Self::Snap(m) => m.as_gen,
+            Self::Snap(m, _) => m.as_gen,
         }
     }
 
@@ -2187,7 +2249,7 @@ impl<'a> RegistryView<'a> {
     pub fn registry_id(self) -> u64 {
         match self {
             Self::Live(r) => r.registry_id(),
-            Self::Snap(m) => m.registry_id,
+            Self::Snap(m, _) => m.registry_id,
         }
     }
 
@@ -2195,7 +2257,7 @@ impl<'a> RegistryView<'a> {
     pub fn domain_epoch(self) -> u64 {
         match self {
             Self::Live(r) => r.domain_epoch(),
-            Self::Snap(m) => m.domain_epoch,
+            Self::Snap(m, _) => m.domain_epoch,
         }
     }
 
@@ -2203,9 +2265,9 @@ impl<'a> RegistryView<'a> {
     pub fn get_descriptor(self, tok: NmResourceToken) -> Result<NmResourceDescriptor, ResourceError> {
         match self {
             Self::Live(r) => r.get_live(tok).map(|m| m.descriptor),
-            Self::Snap(m) => m
+            Self::Snap(m, descs) => m
                 .lookup_idx(tok)
-                .map(|idx| m.descriptors[idx as usize])
+                .map(|idx| descs[idx as usize])
                 .ok_or(ResourceError::InvalidToken),
         }
     }
@@ -2214,7 +2276,7 @@ impl<'a> RegistryView<'a> {
     pub fn explicit_ubwc(self, token_id: u64) -> Option<ExplicitUbwcMeta> {
         match self {
             Self::Live(r) => r.explicit_ubwc(token_id),
-            Self::Snap(m) => {
+            Self::Snap(m, _) => {
                 if m.explicit_ubwc.is_empty() {
                     None
                 } else {
@@ -2228,7 +2290,7 @@ impl<'a> RegistryView<'a> {
     pub fn has_pending_ubwc_flag_inits(self) -> bool {
         match self {
             Self::Live(r) => r.has_pending_ubwc_flag_inits(),
-            Self::Snap(m) => !m.ubwc_flag_init.is_empty(),
+            Self::Snap(m, _) => !m.ubwc_flag_init.is_empty(),
         }
     }
 
@@ -2236,7 +2298,7 @@ impl<'a> RegistryView<'a> {
     pub fn ubwc_flag_init_target(self, token_id: u64) -> Option<UbwcFlagInitTarget> {
         match self {
             Self::Live(r) => r.ubwc_flag_init_target(token_id),
-            Self::Snap(m) => {
+            Self::Snap(m, _) => {
                 if m.ubwc_flag_init.is_empty() {
                     None
                 } else {
@@ -2254,8 +2316,8 @@ impl<'a> RegistryView<'a> {
                 let sz = m.descriptor.gpu_addr.size_bytes;
                 (va, va.saturating_add(sz), m.can_alias_buf())
             }),
-            Self::Snap(m) => m.lookup_idx(tok).map_or((0, 0, true), |idx| {
-                let d = &m.descriptors[idx as usize];
+            Self::Snap(m, descs) => m.lookup_idx(tok).map_or((0, 0, true), |idx| {
+                let d = &descs[idx as usize];
                 let va = d.gpu_addr.va;
                 let sz = d.gpu_addr.size_bytes;
                 (va, va.saturating_add(sz), (m.flags_hints[idx as usize] & 0x80) != 0)
@@ -2267,7 +2329,7 @@ impl<'a> RegistryView<'a> {
     pub fn barrier_hints(self, tok: NmResourceToken) -> u64 {
         match self {
             Self::Live(r) => r.get_live(tok).map_or(1u64, |m| m.barrier_hints() as u64),
-            Self::Snap(m) => m
+            Self::Snap(m, _) => m
                 .lookup_idx(tok)
                 .map_or(1u64, |idx| (m.flags_hints[idx as usize] & 0x7F) as u64),
         }
@@ -2277,7 +2339,7 @@ impl<'a> RegistryView<'a> {
     pub fn alias_domain_if_registered(self, tok: NmResourceToken) -> Option<AliasDomain> {
         match self {
             Self::Live(r) => r.alias_domain_if_registered(tok),
-            Self::Snap(m) => m.lookup_idx(tok).map(|idx| m.alias_domains[idx as usize]),
+            Self::Snap(m, _) => m.lookup_idx(tok).map(|idx| m.alias_domains[idx as usize]),
         }
     }
 
@@ -2297,7 +2359,7 @@ impl<'a> RegistryView<'a> {
     ) -> bool {
         match self {
             Self::Live(r) => r.alias_domains_overlap(a, da, b, db),
-            Self::Snap(_) => {
+            Self::Snap(_, _) => {
                 if a == b {
                     return true;
                 }
@@ -2321,7 +2383,7 @@ impl<'a> RegistryView<'a> {
     pub fn resources_alias(self, a: NmResourceToken, b: NmResourceToken) -> bool {
         match self {
             Self::Live(r) => r.resources_alias(a, b),
-            Self::Snap(_) => {
+            Self::Snap(_, _) => {
                 if a == b {
                     return true;
                 }
@@ -2340,7 +2402,7 @@ impl<'a> RegistryView<'a> {
     ) -> bool {
         match self {
             Self::Live(r) => r.has_ancestor_with_heap_range(token, heap_token, offset, size),
-            Self::Snap(_) => false,
+            Self::Snap(_, _) => false,
         }
     }
 }

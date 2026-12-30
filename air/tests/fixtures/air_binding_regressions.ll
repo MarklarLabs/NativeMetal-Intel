@@ -21,6 +21,7 @@ declare i32 @air.get_num_mip_levels_texture_1d(%struct._texture_1d_t addrspace(1
 declare i32 @air.load.device_coherent.i32.p1i32(i32 addrspace(1)*)
 declare void @air.store.device_coherent.i32.p1i32(i32, i32 addrspace(1)*)
 declare i32 @air.atomic.global.add.u.i32(i32 addrspace(1)*, i32, i32, i32, i1)
+declare i32 @air.atomic.global.cmpxchg.weak.i32(i32 addrspace(1)*, i32*, i32, i32, i32, i32, i1)
 declare void @air.write_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)*, <2 x i32>, <4 x float>, i32, i32)
 declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(%struct._texture_2d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, <2 x i32>, <2 x i32>, i32, i32)
 declare { <4 x float>, i8 } @air.read_texture_1d.v4f32(%struct._texture_1d_t addrspace(1)*, %struct._sampler_t addrspace(2)*, i32, i32, i32, i32)
@@ -463,9 +464,22 @@ entry:
   ret void
 }
 
+; Device buffers mutated only via atomic RMW / cmpxchg must promote reflected access to WRITE
+; even when AIR parameter metadata reports only "air.read".
+define void @atomic_ro_meta_write_promote_kernel(i32 addrspace(1)* %rmw_buf, i32 addrspace(1)* %cas_buf, i32 %tid) {
+entry:
+  %p0 = getelementptr inbounds i32, i32 addrspace(1)* %rmw_buf, i32 %tid
+  %old0 = call i32 @air.atomic.global.add.u.i32(i32 addrspace(1)* %p0, i32 1, i32 4, i32 2, i1 true)
+  %p1 = getelementptr inbounds i32, i32 addrspace(1)* %cas_buf, i32 %tid
+  %exp = alloca i32, align 4
+  store i32 %old0, i32* %exp, align 4
+  %old1 = call i32 @air.atomic.global.cmpxchg.weak.i32(i32 addrspace(1)* %p1, i32* %exp, i32 7, i32 0, i32 0, i32 2, i1 true)
+  ret void
+}
+
 !air.version = !{!0}
 !air.language_version = !{!1}
-!air.kernel = !{!10, !40, !50, !60, !70, !90, !100, !110, !130, !160, !170, !180, !190, !200, !210}
+!air.kernel = !{!10, !40, !50, !60, !70, !90, !100, !110, !130, !160, !170, !180, !190, !200, !210, !220}
 !air.fragment = !{!20, !30, !80, !120}
 !air.vertex = !{!140, !150}
 
@@ -601,3 +615,8 @@ entry:
 !212 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"smem"}
 !213 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
 !214 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!220 = !{ptr @atomic_ro_meta_write_promote_kernel, !2, !221}
+!221 = !{!222, !223, !224}
+!222 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"rmw_buf"}
+!223 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"cas_buf"}
+!224 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}

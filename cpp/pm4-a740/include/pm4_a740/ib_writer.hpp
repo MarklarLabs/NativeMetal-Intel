@@ -18,6 +18,14 @@
 #include "pm4_a740/mesa_a740_regs.hpp"
 #include "pm4_a740/pm4_a740_cabi.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#define NM_PM4_ALWAYS_INLINE __attribute__((always_inline)) inline
+#define NM_PM4_NOINLINE __attribute__((noinline))
+#else
+#define NM_PM4_ALWAYS_INLINE inline
+#define NM_PM4_NOINLINE
+#endif
+
 namespace nm::pm4 {
 
 // Diagnostic attribution of zero-stage barriers / L2 UCHE invalidates to their emit site
@@ -213,7 +221,31 @@ public:
     explicit IbWriter(IbLimits limits = IbLimits{});
     IbWriter(IbLimits limits, SegmentedBatch &&recycled, bool present_only = false);
     void reserve_words(size_t n) {
-        if (n > batch_.words.capacity()) batch_.words.reserve(n);
+        if (!direct_words_ && n > batch_.words.capacity()) batch_.words.reserve(n);
+    }
+    // P2: Attach a pre-reserved 64B-aligned GPU ring buffer window so single-segment IB1 PM4
+    // writes directly into GPU memory (automatically spills to `batch_.words` if exceeded or split).
+    void attach_direct_ring(uint32_t *ring_words, uint32_t cap_words) {
+        if (ring_words && cap_words >= 1024u && batch_.words.empty() && batch_.segments.empty()) {
+            direct_words_ = ring_words;
+            direct_len_ = 0u;
+            direct_cap_ = cap_words;
+        }
+    }
+    [[nodiscard]] bool is_direct_ring_active() const { return direct_words_ != nullptr; }
+    [[nodiscard]] uint32_t direct_word_count() const { return direct_len_; }
+    NM_PM4_NOINLINE void spill_direct_to_vec(size_t extra_needed = 0u) {
+        if (!direct_words_) return;
+        const size_t need = static_cast<size_t>(direct_len_) + extra_needed;
+        if (batch_.words.capacity() < need) {
+            size_t next = batch_.words.capacity() ? (batch_.words.capacity() * 2u) : 4096u;
+            while (next < need) next *= 2u;
+            batch_.words.reserve(next);
+        }
+        batch_.words.assign(direct_words_, direct_words_ + direct_len_);
+        direct_words_ = nullptr;
+        direct_len_ = 0u;
+        direct_cap_ = 0u;
     }
     // Lightweight reset for a single-segment, preamble-free, reloc-free scratch writer
     // (e.g. PerDrawSdsCtx) so per-draw SDS group recording reuses heap capacity with zero malloc/free.
@@ -229,9 +261,9 @@ public:
     // Pre-emission budget check. At a legal split point (not in a pass), closes the
     // current IB segment, opens a new one, emits pre-barrier and restores persistent state.
     // Inside a pass that exceeds limits, returns NM_EMIT_ERR_UNSPLITTABLE_PASS (never degrades).
-    inline NmEmitStatus ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo_refs,
-                                      uint32_t new_relocs, uint32_t segment_kind_flag,
-                                      uint32_t extra_ib2_dwords = 0u) {
+    NM_PM4_ALWAYS_INLINE NmEmitStatus ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo_refs,
+                                                    uint32_t new_relocs, uint32_t segment_kind_flag,
+                                                    uint32_t extra_ib2_dwords = 0u) {
         if (__builtin_expect(segment_open_ && !batch_.segments.empty(), 1)) {
             auto &seg = batch_.segments.back();
             const uint32_t preamble_ovh = limits_.emit_ib1_preamble ? ib1_preamble_dwords() : 0u;
@@ -280,11 +312,13 @@ public:
     // Emit A740 CP_SET_DRAW_STATE(.disable_all_groups = true) to cleanly clear active SDS groups.
     NmEmitStatus emit_disable_all_draw_states();
     // Break consecutive CP_SET_DRAW_STATE PKT7 coalescing before recording a splice offset (e.g. FB-fetch).
-    void break_sds_coalesce() {
-        last_sds_hdr_word_ = UINT32_MAX;
-        last_sds_end_word_ = 0u;
-        last_sds_payload_dwords_ = 0u;
-        last_sds_gid_mask_ = 0u;
+    NM_PM4_ALWAYS_INLINE void break_sds_coalesce() {
+        if (__builtin_expect(last_sds_hdr_word_ != UINT32_MAX, 0)) {
+            last_sds_hdr_word_ = UINT32_MAX;
+            last_sds_end_word_ = 0u;
+            last_sds_payload_dwords_ = 0u;
+            last_sds_gid_mask_ = 0u;
+        }
     }
     // Register an IB2-in-IB2 CP_SET_DRAW_STATE patch (high bit set on ib1_word_offset).
     NmEmitStatus add_ib2_in_ib2_sds_patch(uint32_t dst_ib2_word_offset,
@@ -302,13 +336,18 @@ public:
     // Update cached persistent compute pipeline & bindless state (re-emitted automatically across IB splits).
     void set_compute_state(const PersistentComputeState &state);
     void set_compute_bindless(uint32_t slot, uint64_t va, const NmResourceToken &token);
+    void set_graphics_bindless(uint32_t slot, uint64_t va, const NmResourceToken &token);
     [[nodiscard]] const PersistentComputeState &compute_state() const { return compute_state_; }
     [[nodiscard]] uint32_t segment_count() const { return static_cast<uint32_t>(batch_.segments.size()); }
     // IB1 words emitted so far across all segments. A record-only scratch writer (one segment,
     // no preamble) uses it to mark word offsets inside a recorded GMEM draw body.
-    [[nodiscard]] uint32_t word_count() const { return static_cast<uint32_t>(batch_.words.size()); }
+    [[nodiscard]] uint32_t word_count() const {
+        return direct_words_ ? direct_len_ : static_cast<uint32_t>(batch_.words.size());
+    }
     void patch_word(uint32_t word_index, uint32_t value) {
-        if (word_index < batch_.words.size()) {
+        if (direct_words_) {
+            if (word_index < direct_len_) direct_words_[word_index] = value;
+        } else if (word_index < batch_.words.size()) {
             batch_.words[word_index] = value;
         }
     }
@@ -321,7 +360,7 @@ public:
         }();
         return sDisabled;
     }
-    inline NmEmitStatus emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count) {
+    NM_PM4_ALWAYS_INLINE NmEmitStatus emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count) {
         // pm4_pkt4_hdr takes uint16_t reg offset; reject reg > 0xFFFFu instead of silently truncating.
         if (__builtin_expect(reg == 0 || reg > 0xFFFFu || count == 0 || count >= 0x7Fu || !values, 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -329,22 +368,24 @@ public:
         break_sds_coalesce();
         const NmEmitStatus st = claim_ib1_words(1u + count);
         if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-        batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg), static_cast<uint16_t>(count)));
-        append_claimed_words(values, count);
+        uint32_t *dst = alloc_words(1u + count);
+        dst[0] = pm4_pkt4_hdr(static_cast<uint16_t>(reg), static_cast<uint16_t>(count));
+        std::memcpy(dst + 1u, values, static_cast<size_t>(count) * sizeof(uint32_t));
         return NM_EMIT_OK;
     }
-    inline NmEmitStatus emit_reg32(struct fd_reg_pair reg) {
+    NM_PM4_ALWAYS_INLINE NmEmitStatus emit_reg32(struct fd_reg_pair reg) {
         if (__builtin_expect(reg.reg == 0 || reg.reg > 0xFFFFu, 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         break_sds_coalesce();
         const NmEmitStatus st = claim_ib1_words(2u);
         if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-        batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg.reg), 1u));
-        batch_.words.push_back(static_cast<uint32_t>(reg.value & 0xFFFFFFFFu));
+        uint32_t *dst = alloc_words(2u);
+        dst[0] = pm4_pkt4_hdr(static_cast<uint16_t>(reg.reg), 1u);
+        dst[1] = static_cast<uint32_t>(reg.value & 0xFFFFFFFFu);
         return NM_EMIT_OK;
     }
-    inline NmEmitStatus emit_reg64(struct fd_reg_pair reg_lo, uint64_t value) {
+    NM_PM4_ALWAYS_INLINE NmEmitStatus emit_reg64(struct fd_reg_pair reg_lo, uint64_t value) {
         if (__builtin_expect(reg_lo.reg == 0 || reg_lo.reg > 0xFFFFu, 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
@@ -352,16 +393,63 @@ public:
         const uint64_t combined = value | reg_lo.value;
         const NmEmitStatus st = claim_ib1_words(3u);
         if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-        batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg_lo.reg), 2u));
-        batch_.words.push_back(static_cast<uint32_t>(combined & 0xFFFFFFFFu));
-        batch_.words.push_back(static_cast<uint32_t>((combined >> 32) & 0xFFFFFFFFu));
+        uint32_t *dst = alloc_words(3u);
+        dst[0] = pm4_pkt4_hdr(static_cast<uint16_t>(reg_lo.reg), 2u);
+        dst[1] = static_cast<uint32_t>(combined & 0xFFFFFFFFu);
+        dst[2] = static_cast<uint32_t>((combined >> 32) & 0xFFFFFFFFu);
         return NM_EMIT_OK;
     }
-    inline NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count) {
+    NM_PM4_ALWAYS_INLINE NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count) {
         if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         break_sds_coalesce();
+        // Guard (f): invalidate SYSMEM fast-chain state on any non-RM6_DIRECT_RENDER marker,
+        // compute dispatch, blit, IB2 call, mode switch, or resolve event.
+        switch (opcode) {
+            case CP_SET_MARKER:
+                if (count == 0u || !payload ||
+                    (payload[0] & A6XX_CP_SET_MARKER_0_MODE__MASK) != A6XX_CP_SET_MARKER_0_MODE(RM6_DIRECT_RENDER)) {
+                    invalidate_sysmem_fast_chain();
+                }
+                break;
+            case CP_EXEC_CS:
+            case CP_EXEC_CS_INDIRECT:
+            case CP_BLIT:
+            case CP_MEMCPY:
+            case CP_MEM_TO_MEM:
+                invalidate_sysmem_fast_chain();
+                break;
+            case CP_INDIRECT_BUFFER:
+                invalidate_sysmem_fast_chain();
+                sysmem_mrt_dirty_mask_ = 0xFFu;
+                break;
+            case CP_SET_MODE:
+                if (count > 0u && payload && payload[0] != 0u) {
+                    invalidate_sysmem_fast_chain();
+                }
+                break;
+            case CP_SKIP_IB2_ENABLE_GLOBAL:
+                if (count > 0u && payload && payload[0] != 0u) {
+                    invalidate_sysmem_fast_chain();
+                }
+                break;
+            case CP_SET_VISIBILITY_OVERRIDE:
+                if (count > 0u && payload && payload[0] == 0u) {
+                    invalidate_sysmem_fast_chain();
+                }
+                break;
+            case CP_EVENT_WRITE7:
+                if (count > 0u && payload) {
+                    const uint32_t ev = payload[0] & 0x3Fu;
+                    if (ev == CCU_RESOLVE || ev == CCU_END_RESOLVE_GROUP) {
+                        invalidate_sysmem_fast_chain();
+                    }
+                }
+                break;
+            default:
+                break;
+        }
         if (__builtin_expect(!in_barrier_emit_, 1)) {
             switch (opcode) {
                 case CP_NOP:
@@ -479,14 +567,15 @@ public:
         }
         const NmEmitStatus st = claim_ib1_words(1u + count);
         if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-        batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
-        if (count > 0u) append_claimed_words(payload, count);
+        uint32_t *dst = alloc_words(1u + count);
+        dst[0] = pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count));
+        if (count > 0u) std::memcpy(dst + 1u, payload, static_cast<size_t>(count) * sizeof(uint32_t));
         last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
         return NM_EMIT_OK;
     }
     NmEmitStatus emit_context_reg_bunch(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count);
     NmEmitStatus emit_context_reg_bunch(const std::vector<std::pair<uint32_t, uint32_t>> &reg_vals);
-    inline NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count) {
+    NM_PM4_ALWAYS_INLINE NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count) {
         if (__builtin_expect(count == 0u, 0)) {
             return NM_EMIT_OK;
         }
@@ -495,6 +584,8 @@ public:
         }
         break_sds_coalesce();
         reset_barrier_state();
+        sysmem_mrt_dirty_mask_ = 0xFFu;
+        invalidate_sysmem_fast_chain();
         if (!exact_dirty_domains_disabled() && active_pass_id_ != 0u) {
             if (pass_has_color_) dirty_domains_ |= NM_DIRTY_CCU_COLOR;
             if (pass_has_ds_) dirty_domains_ |= NM_DIRTY_CCU_DEPTH;
@@ -596,8 +687,20 @@ public:
     [[nodiscard]] bool hw_3d_init_emitted() const { return hw_3d_init_emitted_; }
     [[nodiscard]] bool ccu_cntl_emitted() const { return ccu_cntl_emitted_; }
     void mark_ccu_cntl_emitted() { ccu_cntl_emitted_ = true; }
+    [[nodiscard]] uint8_t sysmem_mrt_dirty_mask() const { return sysmem_mrt_dirty_mask_; }
+    void set_sysmem_mrt_dirty_mask(uint8_t mask) { sysmem_mrt_dirty_mask_ = mask; }
+    void reset_sysmem_mrt_dirty_mask() { sysmem_mrt_dirty_mask_ = 0xFFu; }
+    [[nodiscard]] bool sysmem_fast_chain() const { return sysmem_fast_chain_; }
+    void set_sysmem_fast_chain(bool v, uint32_t gras_sc_val = 0u) {
+        sysmem_fast_chain_ = v;
+        if (v) sysmem_fast_gras_sc_ = gras_sc_val;
+    }
+    void set_sysmem_fast_gras_sc(uint32_t gras_sc_val) { sysmem_fast_gras_sc_ = gras_sc_val; }
+    [[nodiscard]] uint32_t sysmem_fast_gras_sc() const { return sysmem_fast_gras_sc_; }
+    void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
+    void set_batch_allow_concurrent_bin(bool allow) { batch_allow_concurrent_bin_ = allow; }
     [[nodiscard]] bool concurrent_bin_active() const { return concurrent_bin_active_; }
     // Adreno 750 Concurrent Binning BV->BR on-chip synchronization barrier (Mesa tu_cmd_buffer.cc:518-558):
     // stalls BV until BR has completed all preceding work/cache cleans before BV reads BR-produced buffers.
@@ -643,7 +746,30 @@ private:
                                     uint32_t extra_ib2_dwords);
     NmEmitStatus open_segment(bool is_continuation);
     NmEmitStatus close_current_segment(bool emit_post_barrier, bool is_final_segment = false);
-    inline NmEmitStatus claim_ib1_words(uint32_t count) {
+    NM_PM4_NOINLINE void grow_words_slow(size_t needed) {
+        size_t cap = batch_.words.capacity();
+        size_t next = cap ? (cap * 2u) : 4096u;
+        while (next < needed) next *= 2u;
+        batch_.words.reserve(next);
+    }
+    NM_PM4_ALWAYS_INLINE uint32_t *alloc_words(uint32_t count) {
+        if (__builtin_expect(direct_words_ != nullptr, 1)) {
+            if (__builtin_expect(static_cast<uint64_t>(direct_len_) + count <= direct_cap_, 1)) {
+                uint32_t *dst = direct_words_ + direct_len_;
+                direct_len_ += count;
+                return dst;
+            }
+            spill_direct_to_vec(count);
+        }
+        const size_t base = batch_.words.size();
+        const size_t need = base + static_cast<size_t>(count);
+        if (__builtin_expect(need > batch_.words.capacity(), 0)) {
+            grow_words_slow(need);
+        }
+        batch_.words.resize(need);
+        return batch_.words.data() + base;
+    }
+    NM_PM4_ALWAYS_INLINE NmEmitStatus claim_ib1_words(uint32_t count) {
         if (__builtin_expect(!segment_open_ || batch_.segments.empty(), 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
@@ -657,12 +783,9 @@ private:
         last_pkt_was_wfi_ = false;
         return NM_EMIT_OK;
     }
-    inline void append_claimed_words(const uint32_t *words, uint32_t count) {
-        if (count <= 8u) {
-            for (uint32_t i = 0; i < count; ++i) batch_.words.push_back(words[i]);
-        } else {
-            batch_.words.insert(batch_.words.end(), words, words + count);
-        }
+    NM_PM4_ALWAYS_INLINE void append_claimed_words(const uint32_t *words, uint32_t count) {
+        uint32_t *dst = alloc_words(count);
+        std::memcpy(dst, words, static_cast<size_t>(count) * sizeof(uint32_t));
     }
     NmEmitStatus emit_sds_entry(uint32_t group_id, const uint32_t entry[3]);
     void reset_barrier_state() {
@@ -686,10 +809,17 @@ private:
 
     IbLimits limits_;
     SegmentedBatch batch_;
+    uint32_t *direct_words_ = nullptr;
+    uint32_t direct_len_ = 0u;
+    uint32_t direct_cap_ = 0u;
     bool present_only_ = false;
     bool segment_open_ = false;
     bool hw_3d_init_emitted_ = false;
     bool ccu_cntl_emitted_ = false;
+    uint8_t sysmem_mrt_dirty_mask_ = 0xFFu;
+    bool sysmem_fast_chain_ = false;
+    uint32_t sysmem_fast_gras_sc_ = 0u;
+    bool batch_allow_concurrent_bin_ = false;
     bool concurrent_bin_active_ = false;
     int8_t last_vpc_attr_gmem_ = -1; // -1 = unknown, 0 = sysmem, 1 = gmem (caches A750 VPC_ATTR_BUF_GMEM_* + CP_THREAD_CONTROL)
     bool in_barrier_emit_ = false;
@@ -716,6 +846,8 @@ private:
     bool pass_has_ds_ = true;
     bool pass_has_uav_writes_ = true;
     PersistentComputeState compute_state_{};
+    uint64_t gfx_bindless_va_[8] = {};
+    NmResourceToken gfx_bindless_tokens_[8] = {};
     TokenIndex seg_bo_index_{}; // over batch_.bo_refs of the open segment
     uint32_t last_sds_hdr_word_ = UINT32_MAX;
     uint32_t last_sds_end_word_ = 0u;

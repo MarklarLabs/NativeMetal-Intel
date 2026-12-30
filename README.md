@@ -5,8 +5,8 @@
 ## Repository Topology
 
 - **`NativeMetal` (`air/`)**: Shared backend-neutral `MTLB + Bitcode + AIR -> NIR` frontend (`air/compiler/`, `air/tests/`, `air/tools/`). Upstream `UniXNU/NativeMetal` directories (`cpp/`, `objc/`, `rust/`, `schema/`, `manifests/`, `linux-busybox/`) remain untouched for clean upstream merges.
-- **`Marklar-Labs/NativeMetal-Intel` (`intel/`)**: Standalone downstream Intel compiler (`libnativemetal_intel.so`) consuming `air/` via `git merge` and compiling directly to Intel EU / Xe ISA via Mesa 27 `jay` (`Xe2`/`Xe3`) and `brw` (`GFX9`–`GFX125`, `XE3P`).
-- **`Marklar-Labs/NativeMetal-AMD` (`amd/`)**: Standalone downstream AMD compiler (`libnativemetal_amd.so`) consuming `air/` via `git merge` and compiling directly to AMD RDNA4 (`GFX12`) ISA via Mesa 27 `ACO`.
+- **`MarklarLabs/NativeMetal-Intel` (`intel/`)**: Standalone downstream Intel compiler (`libnativemetal_intel.so`) consuming `air/` via `git merge` and compiling directly to Intel EU / Xe ISA via Mesa 27 `jay` (`Xe2`/`Xe3`) and `brw` (`GFX9`–`GFX125`, `XE3P`).
+- **`MarklarLabs/NativeMetal-AMD` (`amd/`)**: Standalone downstream AMD compiler (`libnativemetal_amd.so`) consuming `air/` via `git merge` and compiling directly to AMD RDNA4 (`GFX12`) ISA via Mesa 27 `ACO`.
 
 ## Verification
 

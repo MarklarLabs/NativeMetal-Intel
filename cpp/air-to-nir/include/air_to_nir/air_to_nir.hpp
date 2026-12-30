@@ -54,6 +54,13 @@ struct LoweringOptions {
     bool capture_disasm = false;
     uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};
+    uint32_t global_addr_buffer_mask = 0u;
+    struct UboScalarSpec {
+        uint32_t slot = 0u;
+        uint32_t byte_offset = 0u;
+        uint32_t value = 0u;
+    };
+    std::vector<UboScalarSpec> ubo_specs;
     std::unordered_map<uint32_t, FuncConstBinding> func_constants;
     std::unordered_map<std::string, LinkedFunctionTarget> linked_functions;
     std::unordered_map<uint32_t, std::vector<LinkedFunctionTarget>> visible_function_tables;
@@ -116,6 +123,8 @@ struct LoweredReflectionMeta {
     bool uses_discard = false;
     bool uses_subgroups = false;
     bool uses_shared_mem = false;
+    bool has_imageblock_write = false;
+    bool uses_simdgroup_matrix = false;
 };
 
 struct LoweringResult {
@@ -158,13 +167,13 @@ inline uint32_t encode_air_fc_type_str(const std::string &raw) {
 
 // Mesa freedreno/ir3/ir3_spill.c:compute_next_distance() allocates
 // 2 * sizeof(unsigned) * block_count * definitions_count bytes (~8B per block*def pair)
-// for spill distance tracking. Bound pathological CFG/SSA expansion (e.g. MXI.framework
-// astc_enc_8x8 expanding after indirect-deref lowering to ~9029 blocks * 387006 defs ~= 26.7 GiB)
-// before post-lowering optimization and before ir3_shader_from_nir / ir3_ra / ir3_spill.
-// Compute kernels (e.g. MXI astc_enc_4x4/8x8) heavily spill under ir3_ra and spike multi-GiB
-// spill matrices when blocks * defs exceeds these tight limits.
-inline constexpr uint64_t kIr3PreFinalizeBlockDefLimit = 128000000ull;
-inline constexpr uint64_t kIr3PostFinalizeBlockDefLimit = 67108864ull;
+// for spill distance tracking when ir3_ra exceeds hardware register pressure. Bound pathological
+// CFG/SSA expansion (e.g. MXI.framework astc_enc_4x4 at ~3014*104095=313.7M post-finalize and
+// astc_enc_8x8 at ~9029*387006=3.49B pre-finalize) before post-lowering optimization and before
+// ir3_shader_from_nir / ir3_ra / ir3_spill, while accommodating large mutually-exclusive-branch
+// compute LUT kernels (e.g. iOS SoftISP H13FastBayerProc::huemap at 3940*41319=162.8M pre-finalize).
+inline constexpr uint64_t kIr3PreFinalizeBlockDefLimit = 384000000ull;
+inline constexpr uint64_t kIr3PostFinalizeBlockDefLimit = 256000000ull;
 // Graphics uber-shaders (e.g. QuartzCore WindowServer fixed_frag_lph_cph with fc_generic=1:
 // pre-finalize 4699*31625 = 148.6M, post-finalize 3085*25976 = 80.1M, peak RSS 462 MiB) have
 // mutually exclusive branches with low register pressure and compile cleanly without spill OOM.
