@@ -104,7 +104,7 @@ nir_def *lane_permute(nir_builder &b, nir_def *word, const uint8_t sel[16]) {
 nir_def *swap_lanes(nir_builder &b, nir_def *word, unsigned xor_mask) {
     if (!use_amd_lane_ops()) {
         nir_def *own = nir_load_subgroup_invocation(&b);
-        return _nir_build_shuffle(&b, word, nir_ixor_imm(&b, own, xor_mask));
+        return _nir_build_shuffle(&b, word, nir_ixor(&b, own, nir_imm_int(&b, xor_mask)));
     }
     return nir_masked_swizzle_amd(&b, word, .swizzle_mask = 0x1fu | (xor_mask << 10), .fetch_inactive = 1);
 }

@@ -1,0 +1,7 @@
+{
+  global:
+    nm_intel_compile_shader_v1;
+    nm_intel_free_shader_v1;
+  local:
+    *;
+};

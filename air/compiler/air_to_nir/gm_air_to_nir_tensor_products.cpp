@@ -32,7 +32,7 @@ void TensorOpsLowering::raw_lines(const Operand &o, bool left, uint32_t cross_bl
         } else {
             nir_def *other = (l.compiler_opts().matrix_policy == GM_MATRIX_AMD_WMMA_16X16_W32)
                 ? nir_masked_swizzle_amd(&b, held, .swizzle_mask = 0x1f | (16 << 10), .fetch_inactive = 1)
-                : _nir_build_shuffle(&b, held, nir_ixor_imm(&b, lane, 16));
+                : _nir_build_shuffle(&b, held, nir_ixor(&b, lane, nir_imm_int(&b, 16)));
             values[e] = nir_bcsel(&b, nir_ieq_imm(&b, upper, 0), held, other);
             values[8 + e] = nir_bcsel(&b, nir_ieq_imm(&b, upper, 0), other, held);
         }
