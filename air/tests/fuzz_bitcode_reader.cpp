@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Copyright (c) 2026, Garnet contributors
-// libFuzzer harness exercising gm_mtlb_parser, gm_bitcode_reader, and gm_air_metadata on untrusted bytes.
+// Copyright (c) 2026, NativeMetal contributors
+// libFuzzer harness exercising nm_mtlb_parser, nm_bitcode_reader, and nm_air_metadata on untrusted bytes.
 
-#include "gm_air_metadata.h"
-#include "gm_bitcode_reader.h"
-#include "gm_mtlb_parser.h"
+#include "nm_air_metadata.h"
+#include "nm_bitcode_reader.h"
+#include "nm_mtlb_parser.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -17,37 +17,37 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     // 1. Exercise MTLB + FAT32 container parser (both verified and unverified SHA-256 modes)
     {
-        gm::air::MtlbArchive arch;
+        nm::air::MtlbArchive arch;
         std::string err;
-        if (gm::air::parse_mtlb(data, size, false, arch, err)) {
+        if (nm::air::parse_mtlb(data, size, false, arch, err)) {
             for (size_t i = 0; i < arch.functions.size() && i < 4u; ++i) {
                 const auto &fn = arch.functions[i];
                 if (fn.has_bitcode && fn.bitcode_ptr && fn.bitcode_size > 0) {
-                    gm::air::AirModule mod;
+                    nm::air::AirModule mod;
                     std::string berr;
-                    if (gm::air::parse_air_bitcode(fn.bitcode_ptr, fn.bitcode_size, mod, berr)) {
-                        (void)gm::air::parse_air_metadata(mod, berr);
+                    if (nm::air::parse_air_bitcode(fn.bitcode_ptr, fn.bitcode_size, mod, berr)) {
+                        (void)nm::air::parse_air_metadata(mod, berr);
                     }
                 }
             }
         }
         std::string verr;
-        (void)gm::air::parse_mtlb(data, size, true, arch, verr);
+        (void)nm::air::parse_mtlb(data, size, true, arch, verr);
     }
 
     // 2. Exercise raw/wrapped LLVM bitcode reader + metadata extractor directly
     {
-        gm::air::AirModule mod;
+        nm::air::AirModule mod;
         std::string err;
-        if (gm::air::parse_air_bitcode(data, size, mod, err)) {
-            (void)gm::air::parse_air_metadata(mod, err);
+        if (nm::air::parse_air_bitcode(data, size, mod, err)) {
+            (void)nm::air::parse_air_metadata(mod, err);
         }
     }
 
     return 0;
 }
 
-#ifdef GM_FUZZ_STANDALONE
+#ifdef NM_FUZZ_STANDALONE
 #include <cstdio>
 #include <cstdlib>
 #include <vector>

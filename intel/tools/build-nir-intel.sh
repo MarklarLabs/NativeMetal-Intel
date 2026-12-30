@@ -3,7 +3,7 @@
 # compiler & device libraries (libnir, libintel_compiler_nir, libintel_compiler_gen,
 # libintel_compiler [brw], libintel_compiler_jay [jay], libintel_dev, libisl,
 # libcompiler, libmesa_util*, libblake3) in Release and/or Debug configurations,
-# and auto-generate garnet_mesa_abi_flags.h from compile_commands.json.
+# and auto-generate nm_mesa_abi_flags.h from compile_commands.json.
 #
 # Usage:
 #   build-nir-intel.sh [MESA_SRC] OUT_DIR [--mode release|debug|both]
@@ -185,7 +185,7 @@ OPTIONAL_TARGETS=(
 generate_abi_header() {
     local bdir="$1"
     local mode="$2"
-    local out_hdr="$bdir/garnet_mesa_abi_flags.h"
+    local out_hdr="$bdir/nm_mesa_abi_flags.h"
     python3 - "$bdir/compile_commands.json" "$out_hdr" "$mode" "$MESA_COMMIT" <<'PY'
 import hashlib
 import json
@@ -246,20 +246,20 @@ lines = [
     f" * Build type: {mode} | Mesa commit: {commit}",
     " * Include this header BEFORE any Mesa NIR/Intel/BRW/Jay header to lock C/C++20 struct ABI.",
     " */",
-    "#ifndef GARNET_MESA_ABI_FLAGS_H",
-    "#define GARNET_MESA_ABI_FLAGS_H",
+    "#ifndef NM_MESA_ABI_FLAGS_H",
+    "#define NM_MESA_ABI_FLAGS_H",
     "",
-    f'#define GARNET_MESA_BUILD_TYPE "{mode}"',
-    f'#define GARNET_MESA_COMMIT "{commit}"',
-    f"#define GARNET_MESA_BUILD_DEBUG {1 if mode == 'debug' else 0}",
-    f"#define GARNET_MESA_ABI_HASH 0x{abi_hash:016x}ULL",
+    f'#define NM_MESA_BUILD_TYPE "{mode}"',
+    f'#define NM_MESA_COMMIT "{commit}"',
+    f"#define NM_MESA_BUILD_DEBUG {1 if mode == 'debug' else 0}",
+    f"#define NM_MESA_ABI_HASH 0x{abi_hash:016x}ULL",
     "",
 ]
 
 if mode == "debug":
     lines += [
         "#ifdef NDEBUG",
-        '#error "garnet_mesa_abi_flags.h (debug): compile without -DNDEBUG so nir_validate_shader stays active"',
+        '#error "nm_mesa_abi_flags.h (debug): compile without -DNDEBUG so nir_validate_shader stays active"',
         "#endif",
         "",
     ]
@@ -281,7 +281,7 @@ lines += [
     "#endif",
     "#endif",
     "",
-    "#endif /* GARNET_MESA_ABI_FLAGS_H */",
+    "#endif /* NM_MESA_ABI_FLAGS_H */",
     "",
 ]
 out_hdr.write_text("\n".join(lines))

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Public-repository hygiene and zero-SPIR-V / zero-LLVM / zero-DRM gate for intel/.
 set -euo pipefail
 
@@ -36,7 +37,17 @@ if [ -n "$forbidden_hits" ]; then
 fi
 echo "PASS: intel/compiler/ & intel/include/ have zero SPIR-V, libvtn, libLLVM, or DRM references"
 
-echo "=== 4. Modular file-size ceiling scan (< ${MAX_CPP_LINES} lines per .cpp) ==="
+echo "=== 4. Zero proprietary legacy naming scan (intel/) ==="
+prop_re='(\b[Gg]arnet[A-Za-z0-9_]*\b|\bGARNET_[A-Za-z0-9_]*\b|\bgm_[A-Za-z0-9_]+\b|\bGM_[A-Za-z0-9_]+\b|\bGm[A-Z][A-Za-z0-9_]*\b|\bkGm[A-Z][A-Za-z0-9_]*\b|\brdna4[A-Za-z0-9_]*\b|\bnamespace[[:space:]]+gm\b|\bgm::air\b)'
+prop_hits=$(git -C "$TARGET" grep -nE "$prop_re" -- 'intel/' ":!$SCRIPT_REL" 2>/dev/null || true)
+if [ -n "$prop_hits" ]; then
+  printf '%s\n' "$prop_hits"
+  echo "FAIL: legacy proprietary identifier found in tracked intel/ files" >&2
+  exit 1
+fi
+echo "PASS: zero legacy proprietary identifiers in intel/ (0 hits)"
+
+echo "=== 5. Modular file-size ceiling scan (< ${MAX_CPP_LINES} lines per .cpp) ==="
 oversized=0
 while IFS= read -r rel; do
   [ -n "$rel" ] && [ -f "$TARGET/$rel" ] || continue
@@ -51,7 +62,7 @@ if [ "$oversized" -ne 0 ]; then
 fi
 echo "PASS: every tracked intel/ .cpp unit is < ${MAX_CPP_LINES} lines"
 
-echo "=== 5. Shell syntax validation (bash -n) ==="
+echo "=== 6. Shell syntax validation (bash -n) ==="
 sh_checked=0
 while IFS= read -r rel; do
   [ -n "$rel" ] && [ -f "$TARGET/$rel" ] || continue

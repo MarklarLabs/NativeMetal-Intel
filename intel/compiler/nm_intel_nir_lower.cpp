@@ -25,6 +25,25 @@ nir_def *load_push_u32(nir_builder *b,
                                     .base = base_bytes, .range = range_bytes);
 }
 
+// Emit LSC UGM constant-cached load (256 KB L1 + 16 MB L2 blockify-eligible) strictly on Xe3;
+// preserve baseline nir_load_global on all non-Xe3 targets.
+nir_def *load_stage_meta_scalar(nir_builder *b,
+                                const struct intel_device_info *devinfo,
+                                LoweredStageInfo *info,
+                                unsigned bit_size,
+                                nir_def *entry_va,
+                                unsigned align_bytes) {
+    if (is_xe3_only(devinfo)) {
+        if (info)
+            info->xe3_offload_flags |= NM_INTEL_XE3_OFFLOAD_LSC_CONST_L1C;
+        return nir_load_global_constant(b, 1, bit_size, entry_va,
+                                        .access = static_cast<gl_access_qualifier>(
+                                            ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                                        .align_mul = align_bytes);
+    }
+    return nir_load_global(b, 1, bit_size, entry_va, .align_mul = align_bytes);
+}
+
 // Load the 64-bit Stage Binding Table device address pushed at offset 0.
 nir_def *load_stage_table_va(nir_builder *b, const struct intel_device_info *devinfo) {
     nir_def *lo = load_push_u32(b, devinfo, 0, 0, 8);
@@ -33,43 +52,59 @@ nir_def *load_stage_table_va(nir_builder *b, const struct intel_device_info *dev
 }
 
 // Compute the 64-bit VA of a Metal buffer slot inside the Stage Table.
-nir_def *load_buffer_slot_va(nir_builder *b, nir_def *table_va, nir_def *slot_idx) {
+nir_def *load_buffer_slot_va(nir_builder *b,
+                             const struct intel_device_info *devinfo,
+                             LoweredStageInfo *info,
+                             nir_def *table_va,
+                             nir_def *slot_idx) {
     nir_def *byte_off = nir_iadd_imm(
         b,
         nir_imul_imm(b, nir_u2u64(b, slot_idx), 8),
         NM_INTEL_STAGE_TABLE_BUFFER_VA_OFFSET);
     nir_def *entry_va = nir_iadd(b, table_va, byte_off);
-    return nir_load_global(b, 1, 64, entry_va, .align_mul = 8);
+    return load_stage_meta_scalar(b, devinfo, info, 64, entry_va, 8);
 }
 
 // Load the 32-bit byte length of a Metal buffer slot from the Stage Table.
-nir_def *load_buffer_slot_len(nir_builder *b, nir_def *table_va, nir_def *slot_idx) {
+nir_def *load_buffer_slot_len(nir_builder *b,
+                              const struct intel_device_info *devinfo,
+                              LoweredStageInfo *info,
+                              nir_def *table_va,
+                              nir_def *slot_idx) {
     nir_def *byte_off = nir_iadd_imm(
         b,
         nir_imul_imm(b, nir_u2u64(b, slot_idx), 4),
         NM_INTEL_STAGE_TABLE_BUFFER_LEN_OFFSET);
     nir_def *entry_va = nir_iadd(b, table_va, byte_off);
-    return nir_load_global(b, 1, 32, entry_va, .align_mul = 4);
+    return load_stage_meta_scalar(b, devinfo, info, 32, entry_va, 4);
 }
 
 // Load a 32-bit bindless RENDER_SURFACE_STATE handle for a texture / image slot.
-nir_def *load_tex_handle(nir_builder *b, nir_def *table_va, nir_def *slot_idx) {
+nir_def *load_tex_handle(nir_builder *b,
+                         const struct intel_device_info *devinfo,
+                         LoweredStageInfo *info,
+                         nir_def *table_va,
+                         nir_def *slot_idx) {
     nir_def *byte_off = nir_iadd_imm(
         b,
         nir_imul_imm(b, nir_u2u64(b, slot_idx), 4),
         NM_INTEL_STAGE_TABLE_TEX_HANDLE_OFFSET);
     nir_def *entry_va = nir_iadd(b, table_va, byte_off);
-    return nir_load_global(b, 1, 32, entry_va, .align_mul = 4);
+    return load_stage_meta_scalar(b, devinfo, info, 32, entry_va, 4);
 }
 
 // Load a 32-bit Dynamic State SAMPLER_STATE offset for a sampler slot.
-nir_def *load_sampler_handle(nir_builder *b, nir_def *table_va, nir_def *slot_idx) {
+nir_def *load_sampler_handle(nir_builder *b,
+                             const struct intel_device_info *devinfo,
+                             LoweredStageInfo *info,
+                             nir_def *table_va,
+                             nir_def *slot_idx) {
     nir_def *byte_off = nir_iadd_imm(
         b,
         nir_imul_imm(b, nir_u2u64(b, slot_idx), 4),
         NM_INTEL_STAGE_TABLE_SAMPLER_OFF_OFFSET);
     nir_def *entry_va = nir_iadd(b, table_va, byte_off);
-    return nir_load_global(b, 1, 32, entry_va, .align_mul = 4);
+    return load_stage_meta_scalar(b, devinfo, info, 32, entry_va, 4);
 }
 
 // Unwrap a buffer index source coming from vulkan_resource_index, load_vulkan_descriptor,
@@ -178,7 +213,7 @@ bool lower_stage_table_instr(nir_builder *b, nir_instr *instr, void *cb_data) {
         if (tex_handle_idx < 0) {
             ensure_table_va(b, instr, st);
             uint32_t slot = tex->texture_index;
-            nir_def *handle = load_tex_handle(b, st->table_va, nir_imm_int(b, slot));
+            nir_def *handle = load_tex_handle(b, st->devinfo, st->info, st->table_va, nir_imm_int(b, slot));
             nir_tex_instr_add_src(tex, nir_tex_src_texture_handle, handle);
             st->info->live_tex_count = std::max<uint16_t>(
                 st->info->live_tex_count, static_cast<uint16_t>(slot + 1u));
@@ -188,7 +223,7 @@ bool lower_stage_table_instr(nir_builder *b, nir_instr *instr, void *cb_data) {
         if (sampler_handle_idx < 0 && nir_tex_instr_need_sampler(tex)) {
             ensure_table_va(b, instr, st);
             uint32_t slot = tex->sampler_index;
-            nir_def *handle = load_sampler_handle(b, st->table_va, nir_imm_int(b, slot));
+            nir_def *handle = load_sampler_handle(b, st->devinfo, st->info, st->table_va, nir_imm_int(b, slot));
             nir_tex_instr_add_src(tex, nir_tex_src_sampler_handle, handle);
             st->info->live_sampler_count = std::max<uint16_t>(
                 st->info->live_sampler_count, static_cast<uint16_t>(slot + 1u));
@@ -210,15 +245,28 @@ bool lower_stage_table_instr(nir_builder *b, nir_instr *instr, void *cb_data) {
         bool is_const = false;
         uint32_t slot = 0;
         nir_def *slot_idx = unwrap_binding_index(b, intr->src[0].ssa, &is_const, &slot);
-        nir_def *base_va = load_buffer_slot_va(b, st->table_va, slot_idx);
+        nir_def *base_va = load_buffer_slot_va(b, st->devinfo, st->info, st->table_va, slot_idx);
         nir_def *offset = intr->src[1].ssa;
         nir_def *addr = nir_iadd(b, base_va, nir_u2u64(b, offset));
-        nir_def *val = nir_load_global(b, intr->def.num_components, intr->def.bit_size, addr,
-                                       .access = nir_intrinsic_access(intr),
-                                       .align_mul = nir_intrinsic_align_mul(intr),
-                                       .align_offset = nir_intrinsic_align_offset(intr));
+        nir_def *val = nullptr;
+        if (is_xe3_only(st->devinfo) && !st->robust_buffer_access) {
+            // Promote Metal constant-buffer reads on Xe3 to LSC UGM constant loads so Mesa
+            // blockifies uniform ranges into Xe3's 256 KB L1 + 16 MB L2 cache.
+            val = nir_load_global_constant(
+                b, intr->def.num_components, intr->def.bit_size, addr,
+                .access = static_cast<gl_access_qualifier>(
+                    nir_intrinsic_access(intr) | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                .align_mul = nir_intrinsic_align_mul(intr),
+                .align_offset = nir_intrinsic_align_offset(intr));
+            st->info->xe3_offload_flags |= NM_INTEL_XE3_OFFLOAD_LSC_CONST_L1C;
+        } else {
+            val = nir_load_global(b, intr->def.num_components, intr->def.bit_size, addr,
+                                  .access = nir_intrinsic_access(intr),
+                                  .align_mul = nir_intrinsic_align_mul(intr),
+                                  .align_offset = nir_intrinsic_align_offset(intr));
+        }
         if (st->robust_buffer_access) {
-            nir_def *len = load_buffer_slot_len(b, st->table_va, slot_idx);
+            nir_def *len = load_buffer_slot_len(b, st->devinfo, st->info, st->table_va, slot_idx);
             nir_def *need = nir_imm_int(b, (intr->def.num_components * intr->def.bit_size) / 8);
             nir_def *in_bounds = nir_uge(b, len, nir_iadd(b, offset, need));
             val = nir_bcsel(b, in_bounds, val, nir_imm_zero(b, val->num_components, val->bit_size));
@@ -231,15 +279,26 @@ bool lower_stage_table_instr(nir_builder *b, nir_instr *instr, void *cb_data) {
         record_buffer_slot(*st->info, intr->src[0].ssa, false);
         ensure_table_va(b, instr, st);
         nir_def *slot_idx = unwrap_binding_index(b, intr->src[0].ssa, nullptr, nullptr);
-        nir_def *base_va = load_buffer_slot_va(b, st->table_va, slot_idx);
+        nir_def *base_va = load_buffer_slot_va(b, st->devinfo, st->info, st->table_va, slot_idx);
         nir_def *offset = intr->src[1].ssa;
         nir_def *addr = nir_iadd(b, base_va, nir_u2u64(b, offset));
-        nir_def *val = nir_load_global(b, intr->def.num_components, intr->def.bit_size, addr,
-                                       .access = nir_intrinsic_access(intr),
-                                       .align_mul = nir_intrinsic_align_mul(intr),
-                                       .align_offset = nir_intrinsic_align_offset(intr));
+        const gl_access_qualifier acc = nir_intrinsic_access(intr);
+        nir_def *val = nullptr;
+        if (is_xe3_only(st->devinfo) && !st->robust_buffer_access && (acc & ACCESS_NON_WRITEABLE)) {
+            val = nir_load_global_constant(
+                b, intr->def.num_components, intr->def.bit_size, addr,
+                .access = static_cast<gl_access_qualifier>(acc | ACCESS_CAN_REORDER),
+                .align_mul = nir_intrinsic_align_mul(intr),
+                .align_offset = nir_intrinsic_align_offset(intr));
+            st->info->xe3_offload_flags |= NM_INTEL_XE3_OFFLOAD_LSC_CONST_L1C;
+        } else {
+            val = nir_load_global(b, intr->def.num_components, intr->def.bit_size, addr,
+                                  .access = acc,
+                                  .align_mul = nir_intrinsic_align_mul(intr),
+                                  .align_offset = nir_intrinsic_align_offset(intr));
+        }
         if (st->robust_buffer_access) {
-            nir_def *len = load_buffer_slot_len(b, st->table_va, slot_idx);
+            nir_def *len = load_buffer_slot_len(b, st->devinfo, st->info, st->table_va, slot_idx);
             nir_def *need = nir_imm_int(b, (intr->def.num_components * intr->def.bit_size) / 8);
             nir_def *in_bounds = nir_uge(b, len, nir_iadd(b, offset, need));
             val = nir_bcsel(b, in_bounds, val, nir_imm_zero(b, val->num_components, val->bit_size));
@@ -254,7 +313,7 @@ bool lower_stage_table_instr(nir_builder *b, nir_instr *instr, void *cb_data) {
         nir_def *data = intr->src[0].ssa;
         nir_def *slot_idx = unwrap_binding_index(b, intr->src[1].ssa, nullptr, nullptr);
         nir_def *offset = intr->src[2].ssa;
-        nir_def *base_va = load_buffer_slot_va(b, st->table_va, slot_idx);
+        nir_def *base_va = load_buffer_slot_va(b, st->devinfo, st->info, st->table_va, slot_idx);
         nir_def *addr = nir_iadd(b, base_va, nir_u2u64(b, offset));
         nir_store_global(b, data, addr,
                          .write_mask = nir_intrinsic_write_mask(intr),
@@ -269,7 +328,7 @@ bool lower_stage_table_instr(nir_builder *b, nir_instr *instr, void *cb_data) {
         record_buffer_slot(*st->info, intr->src[0].ssa, false);
         ensure_table_va(b, instr, st);
         nir_def *slot_idx = unwrap_binding_index(b, intr->src[0].ssa, nullptr, nullptr);
-        nir_def *len = load_buffer_slot_len(b, st->table_va, slot_idx);
+        nir_def *len = load_buffer_slot_len(b, st->devinfo, st->info, st->table_va, slot_idx);
         nir_def_replace(&intr->def, len);
         st->info->uses_stage_table = true;
         return true;
@@ -279,7 +338,7 @@ bool lower_stage_table_instr(nir_builder *b, nir_instr *instr, void *cb_data) {
         record_buffer_slot(*st->info, intr->src[0].ssa, true);
         ensure_table_va(b, instr, st);
         nir_def *slot_idx = unwrap_binding_index(b, intr->src[0].ssa, nullptr, nullptr);
-        nir_def *base_va = load_buffer_slot_va(b, st->table_va, slot_idx);
+        nir_def *base_va = load_buffer_slot_va(b, st->devinfo, st->info, st->table_va, slot_idx);
         nir_def *addr = nir_iadd(b, base_va, nir_u2u64(b, intr->src[1].ssa));
         nir_atomic_op op = nir_intrinsic_atomic_op(intr);
         nir_def *res = (intr->intrinsic == nir_intrinsic_ssbo_atomic_swap)
@@ -331,6 +390,7 @@ bool lower_air_nir_for_intel(nir_shader *nir,
                              const struct intel_device_info *devinfo,
                              const struct brw_compiler *compiler,
                              bool robust_buffer_access,
+                             bool allow_systolic_dpas,
                              bool use_jay,
                              struct intel_cs_dispatch_params *cs_dispatch_out,
                              LoweredStageInfo &out_info,
@@ -340,6 +400,13 @@ bool lower_air_nir_for_intel(nir_shader *nir,
 
     // 1. Post-AIR NIR cleanup pass sequence.
     NIR_PASS(_, nir, nir_lower_continue_constructs);
+    // Strictly Xe3-only: adapt Metal 4 16x16x16 & FP8 (E4M3FN/E5M2) cooperative matrices
+    // and XVE FP8 ALU ops BEFORE vars_to_ssa / cmat lowering; no-op on non-Xe3.
+    xe3_lower_mtl4_cmat_and_fp8(nir, devinfo, allow_systolic_dpas, out_info.xe3_offload_flags);
+    // Strictly Xe3-only: offload NIR ray queries onto Xe3 enhanced RTUs via trace_ray_intel.
+    xe3_lower_hardware_ray_queries(nir, devinfo, out_info.xe3_offload_flags,
+                                   out_info.uses_ray_query_globals, out_info.lowered_ray_queries);
+
     NIR_PASS(_, nir, nir_lower_vars_to_ssa);
     NIR_PASS(_, nir, nir_opt_copy_prop);
     NIR_PASS(_, nir, nir_opt_constant_folding);
@@ -357,14 +424,21 @@ bool lower_air_nir_for_intel(nir_shader *nir,
                 lower_stage_table_instr(&b, instr, &st);
             }
         }
-        // Reset cached table_va and clean dead resource index intrinsics.
         nir_progress(true, impl, nir_metadata_none);
     }
     NIR_PASS(_, nir, nir_shader_instructions_pass, remove_unused_vulkan_desc_instr,
              nir_metadata_control_flow, nullptr);
     NIR_PASS(_, nir, nir_opt_dce);
 
-    // 3. Lower global/shared/push explicit IO addresses for Intel.
+    // 3. Strictly on Xe3: lower cooperative-matrix load/store/muladd intrinsics BEFORE
+    //    nir_lower_explicit_io converts their memory derefs into 64-bit/32-bit addresses.
+    if (is_xe3_only(devinfo) && nir->info.stage == MESA_SHADER_COMPUTE &&
+        nir->info.cs.has_cooperative_matrix) {
+        unsigned sg_size = nir->info.api_subgroup_size ? nir->info.api_subgroup_size : 32u;
+        NIR_PASS(_, nir, brw_nir_lower_cmat, sg_size);
+    }
+
+    // 4. Lower global/shared/push explicit IO addresses for Intel.
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
              nir_address_format_64bit_global);
     if (nir->info.stage == MESA_SHADER_COMPUTE ||
@@ -374,15 +448,21 @@ bool lower_air_nir_for_intel(nir_shader *nir,
                  nir_address_format_32bit_offset);
     }
 
-    // 4. Run Mesa 27 Intel preprocessing and cooperative-matrix lowering.
+    // 5. Run Mesa 27 Intel preprocessing and (on non-Xe3) cooperative-matrix lowering.
     struct brw_nir_compiler_opts opts = {};
     brw_nir_select_divergence_options(compiler, nir, use_jay);
     brw_preprocess_nir(compiler, nir, &opts);
 
-    if (nir->info.stage == MESA_SHADER_COMPUTE && nir->info.cs.has_cooperative_matrix) {
+    if (!is_xe3_only(devinfo) && nir->info.stage == MESA_SHADER_COMPUTE &&
+        nir->info.cs.has_cooperative_matrix) {
         unsigned sg_size = nir->info.api_subgroup_size ? nir->info.api_subgroup_size
                                                        : (devinfo->ver >= 30 ? 32u : 16u);
         NIR_PASS(_, nir, brw_nir_lower_cmat, sg_size);
+    }
+
+    // Strictly Xe3-only: fuse unrolled dot-product chains into 2048-bit XMX DPAS.
+    if (xe3_opt_systolic_vectorize(nir, devinfo, allow_systolic_dpas)) {
+        out_info.xe3_offload_flags |= NM_INTEL_XE3_OFFLOAD_XMX_DPAS;
     }
 
     if (nir->info.stage == MESA_SHADER_COMPUTE && cs_dispatch_out != nullptr) {
@@ -410,7 +490,12 @@ bool lower_air_nir_for_intel(nir_shader *nir,
             b->cursor = nir_before_instr(&intrin->instr);
             nir_def *tbl_va = load_stage_table_va(b, ctx->devinfo);
             nir_def *wg_va = nir_iadd_imm(b, tbl_va, NM_INTEL_STAGE_TABLE_DISPATCH_META_OFFSET + 12u);
-            nir_def *num_wg = nir_load_global(b, 3, 32, wg_va, .align_mul = 4);
+            nir_def *num_wg = is_xe3_only(ctx->devinfo)
+                ? nir_load_global_constant(b, 3, 32, wg_va,
+                                           .access = static_cast<gl_access_qualifier>(
+                                               ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                                           .align_mul = 4)
+                : nir_load_global(b, 3, 32, wg_va, .align_mul = 4);
             nir_def_replace(&intrin->def, num_wg);
             ctx->info->uses_stage_table = true;
             return true;
@@ -440,9 +525,10 @@ bool lower_air_nir_for_intel(nir_shader *nir,
         }
         case nir_intrinsic_load_ray_query_global_intel: {
             b->cursor = nir_before_instr(&intrin->instr);
-            nir_def *lo = load_push_u32(b, ctx->devinfo, 0u, 8u, 8u);
-            nir_def *hi = load_push_u32(b, ctx->devinfo, 4u, 8u, 8u);
+            nir_def *lo = load_push_u32(b, ctx->devinfo, 0, 8, 8);
+            nir_def *hi = load_push_u32(b, ctx->devinfo, 4, 8, 8);
             nir_def_replace(&intrin->def, nir_pack_64_2x32_split(b, lo, hi));
+            ctx->info->uses_ray_query_globals = true;
             return true;
         }
         default:
@@ -461,7 +547,7 @@ bool lower_air_nir_for_intel(nir_shader *nir,
 }
 
 // Internal Compute ASTC LDR 4x4 2D -> RGBA8 decode kernel for devices lacking
-// native ASTC LDR hardware sampling (e.g. GFX9 Skylake).
+// native ASTC LDR hardware sampling (GFX12.5+ per BSpec HSD 1408144932).
 // Buffer slot 0: packed 128-bit ASTC LDR 4x4 blocks (uint4 per block).
 // Buffer slot 1: destination RGBA8 unorm image buffer (uint32 packed per pixel).
 // Buffer slot 2: metadata struct { uint32 width, height, blocks_x, dst_stride_bytes }.
@@ -487,11 +573,16 @@ nir_shader *build_astc_ldr_4x4_decode_cs(void *mem_ctx,
 
     // Load Stage Table VA pushed at offset 0.
     nir_def *tbl_va = load_stage_table_va(&b, devinfo);
-    nir_def *src_va = load_buffer_slot_va(&b, tbl_va, nir_imm_int(&b, 0));
-    nir_def *dst_va = load_buffer_slot_va(&b, tbl_va, nir_imm_int(&b, 1));
-    nir_def *meta_va = load_buffer_slot_va(&b, tbl_va, nir_imm_int(&b, 2));
+    nir_def *src_va = load_buffer_slot_va(&b, devinfo, nullptr, tbl_va, nir_imm_int(&b, 0));
+    nir_def *dst_va = load_buffer_slot_va(&b, devinfo, nullptr, tbl_va, nir_imm_int(&b, 1));
+    nir_def *meta_va = load_buffer_slot_va(&b, devinfo, nullptr, tbl_va, nir_imm_int(&b, 2));
 
-    nir_def *meta = nir_load_global(&b, 4, 32, meta_va, .align_mul = 16);
+    nir_def *meta = is_xe3_only(devinfo)
+        ? nir_load_global_constant(&b, 4, 32, meta_va,
+                                   .access = static_cast<gl_access_qualifier>(
+                                       ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                                   .align_mul = 16)
+        : nir_load_global(&b, 4, 32, meta_va, .align_mul = 16);
     nir_def *width = nir_channel(&b, meta, 0);
     nir_def *height = nir_channel(&b, meta, 1);
     nir_def *blocks_x = nir_channel(&b, meta, 2);
@@ -507,7 +598,12 @@ nir_shader *build_astc_ldr_4x4_decode_cs(void *mem_ctx,
         nir_def *ly = nir_iand_imm(&b, py, 3);
         nir_def *block_idx = nir_iadd(&b, nir_imul(&b, by, blocks_x), bx);
         nir_def *block_addr = nir_iadd(&b, src_va, nir_u2u64(&b, nir_ishl_imm(&b, block_idx, 4)));
-        nir_def *blk = nir_load_global(&b, 4, 32, block_addr, .align_mul = 16);
+        nir_def *blk = is_xe3_only(devinfo)
+            ? nir_load_global_constant(&b, 4, 32, block_addr,
+                                       .access = static_cast<gl_access_qualifier>(
+                                           ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                                       .align_mul = 16)
+            : nir_load_global(&b, 4, 32, block_addr, .align_mul = 16);
         nir_def *w0 = nir_channel(&b, blk, 0);
         nir_def *w1 = nir_channel(&b, blk, 1);
         nir_def *w2 = nir_channel(&b, blk, 2);

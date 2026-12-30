@@ -13,6 +13,10 @@
  *   - Dispatches jay_compile by default on Xe2 (200) and Xe3 (300) with
  *     NATIVEMETAL_INTEL_NO_JAY=1 fallback to brw, and brw_compile_* on
  *     GFX9..GFX125 and Xe3P (350).
+ *   - Xe3-dedicated optimizations and hardware offloads (VRT register quota,
+ *     2048-bit XMX DPAS + XVE FP8 dequantization, enhanced RTU hardware ray
+ *     queries, 256 KB L1/SLM LSC constant-cache blockify, and Jay Task/Mesh
+ *     URB offload) activate strictly when gfx_verx10 == 300.
  */
 
 #ifndef GALAXITE_NATIVEMETAL_INTEL_ABI_V1_H
@@ -50,8 +54,17 @@ extern "C" {
 #define NM_INTEL_REQ_FLAG_FORCE_SIMD32         (1U << 1) /* Lock SIMD32 subgroup width */
 #define NM_INTEL_REQ_FLAG_FORCE_FMA_MATRIX     (1U << 2) /* Lower simdgroup_matrix to FMA */
 #define NM_INTEL_REQ_FLAG_ROBUST_BUFFER_ACCESS (1U << 3) /* Bounds-check push/SSBO ranges */
-#define NM_INTEL_REQ_FLAG_INTERNAL_ASTC_DECODE (1U << 4) /* Emit GFX9 ASTC LDR 2D->RGBA8 CS */
+#define NM_INTEL_REQ_FLAG_INTERNAL_ASTC_DECODE (1U << 4) /* Emit ASTC LDR 2D->RGBA8 CS */
 #define NM_INTEL_REQ_FLAG_CAPTURE_DISASM       (1U << 5) /* Populate disasm_ptr text */
+#define NM_INTEL_REQ_FLAG_XE3_NO_VRT           (1U << 6) /* Pin Xe3 VRT to fixed 128 GRFs */
+
+/* Active Xe3-only (gfx_verx10 == 300) hardware offload bitmask (xe3_offload_flags) */
+#define NM_INTEL_XE3_OFFLOAD_VRT            (1U << 0) /* Dynamic 32..256 GRF VRT quota */
+#define NM_INTEL_XE3_OFFLOAD_XMX_DPAS       (1U << 1) /* 2048-bit XMX systolic DPAS */
+#define NM_INTEL_XE3_OFFLOAD_XVE_FP8        (1U << 2) /* XVE FP8 (E4M3/E5M2) dequantize */
+#define NM_INTEL_XE3_OFFLOAD_HW_RAYQUERY    (1U << 3) /* Enhanced RTU trace_ray_intel */
+#define NM_INTEL_XE3_OFFLOAD_LSC_CONST_L1C  (1U << 4) /* 256 KB L1/L2 LSC constant load */
+#define NM_INTEL_XE3_OFFLOAD_TASK_MESH_URB  (1U << 5) /* Jay LSC URB Task/Mesh pipeline */
 
 /* Compiler backend that produced the binary */
 #define NM_INTEL_BACKEND_BRW 1U
@@ -189,7 +202,7 @@ struct nm_intel_compiled_shader_v1 {
 	uint8_t  generate_local_id;            /* Hardware local-ID generation mask */
 	uint8_t  walk_order;                   /* Compute walk order hint */
 	uint8_t  uses_efficient_64bit;         /* Xe3P efficient 64-bit state mode */
-	uint8_t  requires_astc_ldr_emu;        /* Device lacks native ASTC LDR sampling (GFX9) */
+	uint8_t  requires_astc_ldr_emu;        /* Device lacks native ASTC LDR sampling (>=125) */
 
 	/* Graphics (VS / FS) & Mesh (TASK / MESH) pipeline state fields */
 	uint32_t vue_urb_entry_read_length;    /* 256-bit URB read length */
@@ -229,7 +242,13 @@ struct nm_intel_compiled_shader_v1 {
 	uint32_t mue_max_primitives;
 	uint32_t mue_max_vertices;
 	uint32_t tue_size_dw;                  /* Task URB Entry size in dwords */
-	uint32_t reserved1;
+
+	/* Xe3-only (gfx_verx10 == 300) VRT & hardware offload metadata (0 on non-Xe3) */
+	uint8_t  xe3_vrt_reg_blocks;           /* Hardware RegistersPerThread in {0..5, 7} */
+	uint8_t  xe3_vrt_grf_units_32;         /* Allocated VRT GRFs / 32 in {1..6, 8} */
+	uint8_t  xe3_max_eu_threads;           /* Concurrent EU threads per Xe3 XVE (4..10) */
+	uint8_t  xe3_offload_flags;            /* NM_INTEL_XE3_OFFLOAD_* bitmask */
+
 	uint64_t reserved2[2];
 };
 
@@ -271,6 +290,8 @@ NM_INTEL_STATIC_ASSERT(offsetof(struct nm_intel_compiled_shader_v1, vue_urb_entr
                        "nm_intel_compiled_shader_v1::vue_urb_entry_read_length offset");
 NM_INTEL_STATIC_ASSERT(offsetof(struct nm_intel_compiled_shader_v1, color_outputs_written) == 204U,
                        "nm_intel_compiled_shader_v1::color_outputs_written offset");
+NM_INTEL_STATIC_ASSERT(offsetof(struct nm_intel_compiled_shader_v1, xe3_vrt_reg_blocks) == 236U,
+                       "nm_intel_compiled_shader_v1::xe3_vrt_reg_blocks offset");
 
 #undef NM_INTEL_STATIC_ASSERT
 

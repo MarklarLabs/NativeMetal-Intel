@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "nm_mesa_intel_bridge.h"
 
-#include "gm_air_metadata.h"
-#include "gm_air_to_nir.h"
-#include "gm_bitcode_reader.h"
-#include "gm_mtlb_parser.h"
+#include "nm_air_metadata.h"
+#include "nm_air_to_nir.h"
+#include "nm_bitcode_reader.h"
+#include "nm_mtlb_parser.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -69,7 +69,6 @@ CachedCompiler *get_or_create_compiler(uint32_t pci_device_id) {
     if (entry->devinfo.verx10 >= 350 && entry->devinfo.slm_size_per_ss_in_kb == 0)
         entry->devinfo.slm_size_per_ss_in_kb = 128;
 
-    // Call brw_compiler_create once per PCI device ID.
     entry->compiler = brw_compiler_create(nullptr, &entry->devinfo);
     if (!entry->compiler) {
         delete entry;
@@ -131,17 +130,21 @@ bool should_use_jay(const struct intel_device_info &devinfo,
         return false;
     if (devinfo.no_jay)
         return false;
-    if (stage == MESA_SHADER_TASK || stage == MESA_SHADER_MESH)
+    // Unlock Jay LSC URB Task/Mesh offload strictly on Xe3 (verx10 == 300);
+    // keep non-Xe3 (e.g. Xe2 200) Task/Mesh routing completely unchanged.
+    if ((stage == MESA_SHADER_TASK || stage == MESA_SHADER_MESH) &&
+        !nm::intel::is_xe3_only(&devinfo)) {
         return false;
+    }
     return true;
 }
 
-const gm::air::AirEntryPointMeta *select_entry_point(const gm::air::AirModule &mod,
+const nm::air::AirEntryPointMeta *select_entry_point(const nm::air::AirModule &mod,
                                                      const char *entry_name) {
     if (entry_name != nullptr && entry_name[0] != '\0') {
         std::string target(entry_name);
         for (const auto &ep : mod.entries) {
-            if (ep.func_name == target || gm::air::extract_itanium_base_name(ep.func_name) == target)
+            if (ep.func_name == target || nm::air::extract_itanium_base_name(ep.func_name) == target)
                 return &ep;
         }
         return nullptr;
@@ -190,14 +193,21 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
 
     const struct intel_device_info &devinfo = cached->devinfo;
     struct brw_compiler *compiler = cached->compiler;
+    const bool is_xe3 = nm::intel::is_xe3_only(&devinfo);
+
+    // Fail closed on Task/Mesh stages for legacy <GFX12.5 hardware lacking mesh geometry pipes.
+    if ((stage == MESA_SHADER_TASK || stage == MESA_SHADER_MESH) && devinfo.verx10 < 125)
+        return NM_INTEL_ERR_UNSUPPORTED_DEV;
 
     void *mem_ctx = ralloc_context(nullptr);
     if (!mem_ctx)
         return NM_INTEL_ERR_OUT_OF_MEMORY;
 
     nir_shader *nir = nullptr;
-    gm::air::GmAirReflectionMeta air_meta = {};
+    nm::air::NmAirReflectionMeta air_meta = {};
     bool force_simd32 = (req->flags & NM_INTEL_REQ_FLAG_FORCE_SIMD32) != 0;
+    const bool allow_systolic_dpas =
+        ((req->flags & NM_INTEL_REQ_FLAG_FORCE_FMA_MATRIX) == 0) && devinfo.has_systolic;
 
     if (is_internal_astc) {
         if (stage != MESA_SHADER_COMPUTE) {
@@ -210,20 +220,19 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
             return NM_INTEL_ERR_NIR_LOWER;
         }
     } else {
-        // Parse MTLB archive or raw LLVM/AIR bitcode without libLLVM / SPIR-V.
         const uint8_t *bc_ptr = nullptr;
         size_t bc_size = 0;
         std::string err;
 
-        gm::air::MtlbArchive archive;
+        nm::air::MtlbArchive archive;
         if (req->air_size >= 4 &&
             std::memcmp(req->air_data, "MTLB", 4) == 0) {
-            if (!gm::air::parse_mtlb(req->air_data, static_cast<size_t>(req->air_size),
+            if (!nm::air::parse_mtlb(req->air_data, static_cast<size_t>(req->air_size),
                                      false, archive, err)) {
                 ralloc_free(mem_ctx);
                 return NM_INTEL_ERR_AIR_PARSE;
             }
-            const gm::air::MtlbFunctionEntry *fn = nullptr;
+            const nm::air::MtlbFunctionEntry *fn = nullptr;
             if (req->entry_name && req->entry_name[0] != '\0')
                 fn = archive.find_function(req->entry_name);
             else if (!archive.functions.empty())
@@ -235,48 +244,49 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
             bc_ptr = fn->bitcode_ptr;
             bc_size = fn->bitcode_size;
         } else {
-            if (!gm::air::unwrap_bitcode(req->air_data, static_cast<size_t>(req->air_size),
+            if (!nm::air::unwrap_bitcode(req->air_data, static_cast<size_t>(req->air_size),
                                          bc_ptr, bc_size, err)) {
                 ralloc_free(mem_ctx);
                 return NM_INTEL_ERR_AIR_PARSE;
             }
         }
 
-        gm::air::AirModule mod;
-        if (!gm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err) ||
-            !gm::air::parse_air_metadata(mod, err)) {
+        nm::air::AirModule mod;
+        if (!nm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err) ||
+            !nm::air::parse_air_metadata(mod, err)) {
             ralloc_free(mem_ctx);
             return NM_INTEL_ERR_AIR_PARSE;
         }
 
-        const gm::air::AirEntryPointMeta *ep = select_entry_point(mod, req->entry_name);
+        const nm::air::AirEntryPointMeta *ep = select_entry_point(mod, req->entry_name);
         if (!ep) {
             ralloc_free(mem_ctx);
             return NM_INTEL_ERR_AIR_PARSE;
         }
 
-        gm::air::GmAirCompilerOptions copts = {};
+        nm::air::NmAirCompilerOptions copts = {};
         copts.nir_options = &compiler->nir_options[stage];
-        copts.max_shared_memory_bytes = 65536u;
+        // Xe3 expands shared L1/SLM to 256 KB per Xe3 core (128 KB max workgroup SLM);
+        // keep 64 KB cap unchanged on all non-Xe3 targets.
+        copts.max_shared_memory_bytes = is_xe3 ? 131072u : 65536u;
         copts.default_wave_size = (devinfo.ver >= 30) ? 32u : 16u;
         copts.simdgroup_wave_size = 32u;
-        copts.matrix_policy =
-            ((req->flags & NM_INTEL_REQ_FLAG_FORCE_FMA_MATRIX) || !devinfo.has_systolic)
-                ? gm::air::GM_MATRIX_FMA_SCALAR
-                : gm::air::GM_MATRIX_INTEL_DPAS_SX8;
+        copts.matrix_policy = allow_systolic_dpas
+                                  ? nm::air::NM_MATRIX_INTEL_DPAS_SX8
+                                  : nm::air::NM_MATRIX_FMA_SCALAR;
         copts.intel_dpas_exec_size = (devinfo.ver >= 20) ? 16u : 8u;
         copts.intel_dpas_has_bf16 = devinfo.has_bfloat16;
         copts.use_amd_rt_intrinsics = false;
 
-        gm::air::GmAirLoweringOptions lopts = {};
+        nm::air::NmAirLoweringOptions lopts = {};
         lopts.allow_fp16 = true;
         lopts.bindless = true;
         lopts.local_size_override[0] = req->override_local_size[0];
         lopts.local_size_override[1] = req->override_local_size[1];
         lopts.local_size_override[2] = req->override_local_size[2];
 
-        gm::air::GmAirNirOutput air_out = gm::air::lower_air_to_nir(copts, mod, *ep, lopts);
-        if (air_out.status != gm::air::GM_AIR_OK || !air_out.nir) {
+        nm::air::NmAirNirOutput air_out = nm::air::lower_air_to_nir(copts, mod, *ep, lopts);
+        if (air_out.status != nm::air::NM_AIR_OK || !air_out.nir) {
             ralloc_free(mem_ctx);
             return NM_INTEL_ERR_NIR_LOWER;
         }
@@ -288,17 +298,15 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
             force_simd32 = true;
     }
 
-    // Apply compute workgroup override if NIR has 0 local size.
-    if (stage == MESA_SHADER_COMPUTE) {
+    if (stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_TASK || stage == MESA_SHADER_MESH) {
         if (nir->info.workgroup_size[0] == 0)
-            nir->info.workgroup_size[0] = req->override_local_size[0] ? req->override_local_size[0] : 8u;
+            nir->info.workgroup_size[0] = req->override_local_size[0] ? req->override_local_size[0] : 32u;
         if (nir->info.workgroup_size[1] == 0)
             nir->info.workgroup_size[1] = req->override_local_size[1] ? req->override_local_size[1] : 1u;
         if (nir->info.workgroup_size[2] == 0)
             nir->info.workgroup_size[2] = req->override_local_size[2] ? req->override_local_size[2] : 1u;
     }
 
-    // Enforce Metal simdgroup=32 contract and normalize NIR subgroup bounds.
     if (force_simd32) {
         nir->info.api_subgroup_size = 32;
         nir->info.min_subgroup_size = 32;
@@ -317,7 +325,8 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
     struct intel_cs_dispatch_params cs_dispatch = {};
     nm::intel::LoweredStageInfo lowered = {};
     std::string lower_err;
-    if (!nm::intel::lower_air_nir_for_intel(nir, &devinfo, compiler, robust, use_jay,
+    if (!nm::intel::lower_air_nir_for_intel(nir, &devinfo, compiler, robust, allow_systolic_dpas,
+                                            use_jay,
                                             stage == MESA_SHADER_COMPUTE ? &cs_dispatch : nullptr,
                                             lowered, lower_err)) {
         ralloc_free(mem_ctx);
@@ -325,10 +334,11 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
     }
 
     // Build push layout: 32B cross-thread range 0 holding Stage Table VA at offset 0
-    // (+ 32B per-thread subgroup_id GRF at dword index 8 on pre-XeHP GPGPU_WALKER).
+    // (+ 32B for pre-XeHP per-thread subgroup_id OR Xe3 RT dispatch globals VA at offset +8B).
     struct intel_push_layout push_layout = {};
     const bool need_pre125_per_thread_sg = (stage == MESA_SHADER_COMPUTE && devinfo.verx10 < 125);
-    push_layout.push_sizes[0] = need_pre125_per_thread_sg ? 64 : 32;
+    push_layout.push_sizes[0] =
+        (need_pre125_per_thread_sg || (is_xe3 && lowered.uses_ray_query_globals)) ? 64 : 32;
 
     union brw_any_prog_key key = {};
     if (devinfo.verx10 >= 350)
@@ -355,7 +365,6 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
                             INTEL_VUE_LAYOUT_FIXED, 1);
     }
 
-    // Dispatch Jay (Xe2/Xe3 default) or BRW (GFX9..125, Xe3P, or fallback).
     const intel_shader_bin *bin = nullptr;
     uint32_t backend_used = NM_INTEL_BACKEND_BRW;
 
@@ -366,6 +375,9 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
         jparams.nir = nir;
         jparams.key = &key;
         jparams.push_layout = push_layout;
+        if (is_xe3 && force_simd32 && stage == MESA_SHADER_COMPUTE && !nir->info.ray_queries) {
+            jparams.simd_override = 32;
+        }
         if (stage == MESA_SHADER_COMPUTE) {
             jparams.cs.dispatch = cs_dispatch;
             jparams.cs.push = cs_push;
@@ -450,7 +462,7 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
 
     out.slm_size = info.total_shared;
     out.scratch_size_per_thread = info.total_scratch;
-    out.ray_query_count = static_cast<uint16_t>(info.ray_queries);
+    out.ray_query_count = static_cast<uint16_t>(std::max<unsigned>(info.ray_queries, nir->info.ray_queries));
     out.live_buffer_mask = lowered.live_buffer_mask;
     out.written_buffer_mask = lowered.written_buffer_mask;
     out.live_tex_count = lowered.live_tex_count;
@@ -548,6 +560,31 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
             (nir->info.outputs_written >> FRAG_RESULT_DATA0) & 0xffu);
         if (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR))
             out.color_outputs_written |= 0x1u;
+    }
+
+    // Populate strictly Xe3-only (gfx_verx10 == 300) VRT & hardware offload metadata;
+    // guaranteed 0 on all non-Xe3 targets.
+    if (is_xe3) {
+        out.ray_query_count = std::max<uint16_t>(out.ray_query_count, lowered.lowered_ray_queries);
+        if (out.push_sizes[0] == 0) {
+            for (int i = 0; i < 4; ++i)
+                out.push_sizes[i] = push_layout.push_sizes[i];
+        }
+        const auto vrt = nm::intel::xe3_compute_vrt_quota(&devinfo, info.grf_used,
+                                                          req->flags, req->max_threads_per_tg);
+        out.xe3_vrt_reg_blocks = vrt.reg_blocks;
+        out.xe3_vrt_grf_units_32 = vrt.grf_units_32;
+        out.xe3_max_eu_threads = vrt.max_eu_threads;
+        uint8_t xflags = lowered.xe3_offload_flags;
+        if (vrt.dynamic_vrt_active)
+            xflags |= NM_INTEL_XE3_OFFLOAD_VRT;
+        if (out.uses_systolic)
+            xflags |= NM_INTEL_XE3_OFFLOAD_XMX_DPAS;
+        if ((stage == MESA_SHADER_TASK || stage == MESA_SHADER_MESH) &&
+            backend_used == NM_INTEL_BACKEND_JAY) {
+            xflags |= NM_INTEL_XE3_OFFLOAD_TASK_MESH_URB;
+        }
+        out.xe3_offload_flags = xflags;
     }
 
     if (req->flags & NM_INTEL_REQ_FLAG_CAPTURE_DISASM) {

@@ -25,12 +25,10 @@ INTEL_COMPILER_DIR := $(CURDIR)/compiler
 include $(AIR_COMPILER_DIR)/sources.mk
 include $(INTEL_COMPILER_DIR)/sources.mk
 
-ALL_SRCS := $(AIR_FRONTEND_SRCS) $(INTEL_COMPILER_SRCS)
-ALL_OBJS := $(patsubst %.cpp,$(OUT_DIR)/obj/%.o,$(subst /,__,$(patsubst ../%,dotdot/%,$(ALL_SRCS))))
-
-# Simpler deterministic object naming inside OUT_DIR/obj.
 OBJ_DIR := $(OUT_DIR)/obj
-SRCS_TO_OBJ = $(addprefix $(OBJ_DIR)/,$(addsuffix .o,$(notdir $(1))))
+AIR_OBJS := $(patsubst $(AIR_COMPILER_DIR)/%.cpp,$(OBJ_DIR)/air/%.o,$(AIR_FRONTEND_SRCS))
+INTEL_OBJS := $(patsubst $(INTEL_COMPILER_DIR)/%.cpp,$(OBJ_DIR)/intel/%.o,$(INTEL_COMPILER_SRCS))
+ALL_OBJS := $(AIR_OBJS) $(INTEL_OBJS)
 
 MESA_LIBS := $(shell cat $(MESA_BUILD_DIR)/nm_intel_mesa_compiler_libs.txt)
 SYS_LIBS := $(shell $(PKG_CONFIG) --libs zlib libzstd) -lpthread -ldl -lm
@@ -60,9 +58,9 @@ MESA_INCS := \
 	-I$(MESA_BUILD_DIR)/src/util/format
 
 COMMON_FLAGS := -std=c++20 -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections \
-	-DGM_AIR_HAS_MESA=1 -DGM_AIR_USE_MESA_ABI_FLAGS=1 \
+	-DNM_AIR_HAS_MESA=1 -DNM_AIR_USE_MESA_ABI_FLAGS=1 \
 	-I$(CURDIR)/include -I$(INTEL_COMPILER_DIR) -I$(AIR_COMPILER_DIR) $(MESA_INCS) \
-	-include $(MESA_BUILD_DIR)/garnet_mesa_abi_flags.h \
+	-include $(MESA_BUILD_DIR)/nm_mesa_abi_flags.h \
 	-Wno-deprecated-declarations -Wno-missing-field-initializers -Wno-unused-parameter -Wno-c99-designator
 
 ifeq ($(MODE),debug)
@@ -81,20 +79,17 @@ LDFLAGS_ALL := -shared -Wl,--gc-sections -Wl,--version-script=$(CURDIR)/nativeme
 
 all: $(TARGET)
 
-$(TARGET): $(ALL_SRCS) $(MESA_LIBS) $(CURDIR)/nativemetal_intel.map
-	@mkdir -p $(OBJ_DIR)
-	@echo "=== Compiling $(words $(ALL_SRCS)) C++20 units ($(MODE)) ==="
-	@objs=""; \
-	for src in $(ALL_SRCS); do \
-		obj="$(OBJ_DIR)/$$(basename "$$src" .cpp).o"; \
-		if [ ! -f "$$obj" ] || [ "$$src" -nt "$$obj" ]; then \
-			$(CXX) $(CXXFLAGS_ALL) -c "$$src" -o "$$obj" || exit 1; \
-		fi; \
-		objs="$$objs $$obj"; \
-	done; \
-	echo "=== Linking $(TARGET) ==="; \
-	$(CXX) $(LDFLAGS_ALL) -o "$(TARGET)" $$objs -Wl,--start-group $(MESA_LIBS) -Wl,--end-group $(SYS_LIBS)
-	@echo "=== Built $(TARGET) OK ==="
+$(OBJ_DIR)/air/%.o: $(AIR_COMPILER_DIR)/%.cpp $(MESA_BUILD_DIR)/nm_mesa_abi_flags.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS_ALL) -c $< -o $@
+
+$(OBJ_DIR)/intel/%.o: $(INTEL_COMPILER_DIR)/%.cpp $(MESA_BUILD_DIR)/nm_mesa_abi_flags.h $(CURDIR)/include/nativemetal_intel_abi_v1.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS_ALL) -c $< -o $@
+
+$(TARGET): $(ALL_OBJS) $(MESA_LIBS) $(CURDIR)/nativemetal_intel.map
+	@mkdir -p $(OUT_DIR)
+	$(CXX) $(LDFLAGS_ALL) -o "$@" $(ALL_OBJS) -Wl,--start-group $(MESA_LIBS) -Wl,--end-group $(SYS_LIBS)
 
 clean:
 	rm -rf $(OUT_DIR)

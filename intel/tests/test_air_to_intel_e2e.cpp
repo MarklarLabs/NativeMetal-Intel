@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Dual-Mesa E2E verification harness for libnativemetal_intel.so across all
-// 7 Mesa ANV hardware targets (GFX9..XE3P) via pure POD C ABI dlopen/dlsym.
+// 7 Mesa ANV hardware targets (GFX9..XE3P) via pure POD C ABI dlopen/dlsym,
+// including Xe3-dedicated (verx10 == 300) VRT, 2048-bit XMX/FP8, RTU hardware
+// ray queries, 256 KB L1/SLM LSC constant-cache promotion, Jay Task/Mesh URB
+// offloads, and strict non-Xe3 isolation checks.
 
 #include "nativemetal_intel_abi_v1.h"
 
@@ -70,7 +73,8 @@ nm_intel_compile_req_v1 make_req(uint32_t pci_id,
                                  uint32_t stage,
                                  uint32_t flags,
                                  const std::vector<uint8_t> *bc,
-                                 const char *entry) {
+                                 const char *entry,
+                                 uint32_t lx = 64) {
     nm_intel_compile_req_v1 req = {};
     req.abi_version = NM_INTEL_ABI_VERSION;
     req.struct_size = sizeof(req);
@@ -80,10 +84,15 @@ nm_intel_compile_req_v1 make_req(uint32_t pci_id,
     req.air_data = bc ? bc->data() : nullptr;
     req.air_size = bc ? bc->size() : 0;
     req.entry_name = entry;
-    req.override_local_size[0] = 64;
+    req.override_local_size[0] = lx;
     req.override_local_size[1] = 1;
     req.override_local_size[2] = 1;
     return req;
+}
+
+bool is_valid_xe3_vrt_block(uint8_t blk) {
+    // Xe3 VRT hardware supports {0..5, 7} -> {32, 64, 96, 128, 160, 192, 256} GRFs (block 6 / 224 GRFs invalid).
+    return blk <= 7u && blk != 6u;
 }
 
 void verify_shader_basics(const nm_intel_compiled_shader_v1 *s,
@@ -98,9 +107,11 @@ void verify_shader_basics(const nm_intel_compiled_shader_v1 *s,
     check_cond(s->gfx_verx10 == t.expected_verx10,
                (label + ": gfx_verx10").c_str(),
                "got=" + std::to_string(s->gfx_verx10) + " exp=" + std::to_string(t.expected_verx10));
-    check_cond(s->walker_kind == t.expected_walker,
-               (label + ": walker_kind").c_str(),
-               "got=" + std::to_string(s->walker_kind) + " exp=" + std::to_string(t.expected_walker));
+    if (s->stage == NM_INTEL_STAGE_COMPUTE) {
+        check_cond(s->walker_kind == t.expected_walker,
+                   (label + ": walker_kind").c_str(),
+                   "got=" + std::to_string(s->walker_kind) + " exp=" + std::to_string(t.expected_walker));
+    }
     check_cond(s->compiler_backend == expected_backend,
                (label + ": compiler_backend").c_str(),
                "got=" + std::to_string(s->compiler_backend) + " exp=" + std::to_string(expected_backend));
@@ -110,6 +121,24 @@ void verify_shader_basics(const nm_intel_compiled_shader_v1 *s,
                "got=" + std::to_string(s->requires_astc_ldr_emu));
     if (t.expected_verx10 >= 350) {
         check_cond(s->uses_efficient_64bit == 1u, (label + ": xe3p uses_efficient_64bit").c_str());
+    }
+
+    // Enforce strict non-Xe3 isolation: every non-Xe3 target (verx10 != 300) MUST have zero Xe3 fields!
+    if (t.expected_verx10 != 300) {
+        check_cond(s->xe3_vrt_reg_blocks == 0u &&
+                   s->xe3_vrt_grf_units_32 == 0u &&
+                   s->xe3_max_eu_threads == 0u &&
+                   s->xe3_offload_flags == 0u,
+                   (label + ": strict non-Xe3 zero offload/VRT isolation").c_str());
+    } else {
+        check_cond(is_valid_xe3_vrt_block(s->xe3_vrt_reg_blocks) &&
+                   s->xe3_vrt_grf_units_32 == static_cast<uint8_t>(s->xe3_vrt_reg_blocks + 1u) &&
+                   static_cast<uint32_t>(s->xe3_vrt_grf_units_32) * 32u >= s->grf_used[0] &&
+                   s->xe3_max_eu_threads >= 4u && s->xe3_max_eu_threads <= 10u,
+                   (label + ": valid Xe3 VRT hardware block & EU occupancy").c_str(),
+                   "blk=" + std::to_string(s->xe3_vrt_reg_blocks) +
+                   " grf=" + std::to_string(s->grf_used[0]) +
+                   " thr=" + std::to_string(s->xe3_max_eu_threads));
     }
 }
 
@@ -143,9 +172,13 @@ int main(int argc, char **argv) {
 
     auto e2e_bc = read_file(bc_dir + "/air_e2e_kernels.bc");
     auto simd_mat_bc = read_file(bc_dir + "/air_simd_matrix.bc");
-    check_cond(!e2e_bc.empty(), "loaded air_e2e_kernels.bc");
-    check_cond(!simd_mat_bc.empty(), "loaded air_simd_matrix.bc");
-    if (e2e_bc.empty() || simd_mat_bc.empty()) {
+    auto mtl4_bc = read_file(bc_dir + "/air_m3_ai_wmma_mtl4.bc");
+    auto mesh_bc = read_file(bc_dir + "/air_m4a_mesh_tess_tile.bc");
+    auto rt_bc = read_file(bc_dir + "/air_m4b_rt.bc");
+    check_cond(!e2e_bc.empty() && !simd_mat_bc.empty() &&
+               !mtl4_bc.empty() && !mesh_bc.empty() && !rt_bc.empty(),
+               "loaded all 5 AIR bitcode test fixtures");
+    if (e2e_bc.empty() || simd_mat_bc.empty() || mtl4_bc.empty() || mesh_bc.empty() || rt_bc.empty()) {
         dlclose(dl);
         return 1;
     }
@@ -165,6 +198,11 @@ int main(int argc, char **argv) {
         std::vector<uint8_t> junk = {0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04};
         auto bad_air = make_req(0xB080, NM_INTEL_STAGE_COMPUTE, 0, &junk, "vec_add_kernel");
         check_cond(compile_fn(&bad_air, &s) == NM_INTEL_ERR_AIR_PARSE, "invalid AIR rejected");
+
+        // Legacy <125 hardware honestly rejects Task/Mesh stages.
+        auto skl_mesh = make_req(0x1912, NM_INTEL_STAGE_MESH, 0, &mesh_bc, "mesh_tri_basic");
+        check_cond(compile_fn(&skl_mesh, &s) == NM_INTEL_ERR_UNSUPPORTED_DEV,
+                   "GFX9 honestly rejects NM_INTEL_STAGE_MESH");
     }
 
     // 2. Internal Compute ASTC LDR 4x4 2D -> RGBA8 decode kernel across BRW (0x1912) and Jay (0xB080).
@@ -198,6 +236,12 @@ int main(int argc, char **argv) {
                        "rc=" + std::to_string(rc));
             if (rc == NM_INTEL_OK && s) {
                 verify_shader_basics(s, t, t.expected_backend, "vec_add");
+                if (t.expected_verx10 == 300) {
+                    check_cond((s->xe3_offload_flags & NM_INTEL_XE3_OFFLOAD_VRT) != 0 &&
+                               (s->xe3_offload_flags & NM_INTEL_XE3_OFFLOAD_LSC_CONST_L1C) != 0 &&
+                               s->xe3_max_eu_threads == 10u,
+                               "Xe3 vec_add activates VRT (10 EU threads/XVE) + 256 KB L1/L2 LSC constant load");
+                }
                 free_fn(s);
             }
         }
@@ -264,15 +308,14 @@ int main(int argc, char **argv) {
                        "rc=" + std::to_string(rc));
             if (rc == NM_INTEL_OK && s) {
                 verify_shader_basics(s, t, t.expected_backend, "mul_f16_fma");
-                if (!t.expect_systolic_capable) {
-                    check_cond(s->uses_systolic == 0u,
-                               (std::string(t.name) + "/mul_f16_fma uses_systolic==0").c_str());
-                }
+                check_cond(s->uses_systolic == 0u,
+                           (std::string(t.name) + "/mul_f16_fma uses_systolic==0").c_str());
                 free_fn(s);
             }
         }
 
-        // 3f. Hardware DPAS systolic matrix path on systolic-capable SKUs (ARL-H, DG2, Xe2, Xe3, Xe3P).
+        // 3f. Hardware DPAS systolic matrix path on mul_f16 (FP16 accumulator supported on SIMD16
+        //     DPAS verx10 >= 200: Xe2, Xe3, Xe3P; GFX125 SIMD8 DPAS requires FP32 accum -> FMA).
         if (t.expect_systolic_capable) {
             auto req = make_req(t.pci_id, NM_INTEL_STAGE_COMPUTE, 0u, &simd_mat_bc, "mul_f16");
             nm_intel_compiled_shader_v1 *s = nullptr;
@@ -282,8 +325,159 @@ int main(int argc, char **argv) {
                        "rc=" + std::to_string(rc));
             if (rc == NM_INTEL_OK && s) {
                 verify_shader_basics(s, t, t.expected_backend, "mul_f16_dpas");
+                const uint32_t expected_sys = (t.expected_verx10 >= 200) ? 1u : 0u;
+                check_cond(s->uses_systolic == expected_sys,
+                           (std::string(t.name) + "/mul_f16_dpas uses_systolic").c_str(),
+                           "got=" + std::to_string(s->uses_systolic));
+                if (t.expected_verx10 == 300) {
+                    check_cond((s->xe3_offload_flags & NM_INTEL_XE3_OFFLOAD_XMX_DPAS) != 0,
+                               "Xe3 mul_f16_dpas reports NM_INTEL_XE3_OFFLOAD_XMX_DPAS");
+                }
                 free_fn(s);
             }
+        }
+    }
+
+    // 4. Xe3-only (0xB080, verx10 == 300) dedicated optimizations & hardware offloads,
+    //    paired with non-Xe3 Xe2 (0x64A0, verx10 == 200) non-interference proofs.
+    const TargetSpec &xe2_spec = kTargets[6];
+    const TargetSpec &xe3_spec = kTargets[7];
+
+    // 4a. Xe3 VRT dynamic offload + LSC UGM L1C constant-cache promotion vs NO_VRT flag/env pins.
+    {
+        auto dyn_req = make_req(xe3_spec.pci_id, NM_INTEL_STAGE_COMPUTE, 0u, &e2e_bc, "vec_add_kernel");
+        nm_intel_compiled_shader_v1 *dyn_s = nullptr;
+        int dyn_rc = compile_fn(&dyn_req, &dyn_s);
+        check_cond(dyn_rc == NM_INTEL_OK && dyn_s != nullptr, "Xe3 dynamic VRT + LSC compile rc==OK");
+        if (dyn_rc == NM_INTEL_OK && dyn_s) {
+            check_cond((dyn_s->xe3_offload_flags & NM_INTEL_XE3_OFFLOAD_VRT) != 0 &&
+                       (dyn_s->xe3_offload_flags & NM_INTEL_XE3_OFFLOAD_LSC_CONST_L1C) != 0 &&
+                       dyn_s->xe3_max_eu_threads == 10u,
+                       "Xe3 vec_add_kernel activates VRT (10 EU threads) and LSC UGM L1C constant cache");
+            free_fn(dyn_s);
+        }
+
+        auto req = make_req(xe3_spec.pci_id, NM_INTEL_STAGE_COMPUTE,
+                            NM_INTEL_REQ_FLAG_XE3_NO_VRT, &e2e_bc, "vec_add_kernel");
+        nm_intel_compiled_shader_v1 *s = nullptr;
+        int rc = compile_fn(&req, &s);
+        check_cond(rc == NM_INTEL_OK && s != nullptr, "Xe3 NO_VRT flag compile rc==OK");
+        if (rc == NM_INTEL_OK && s) {
+            check_cond(s->xe3_vrt_reg_blocks == 3u &&
+                       s->xe3_vrt_grf_units_32 == 4u &&
+                       s->xe3_max_eu_threads == 8u &&
+                       (s->xe3_offload_flags & NM_INTEL_XE3_OFFLOAD_VRT) == 0,
+                       "Xe3 NO_VRT pins fixed 128 GRFs (block=3, threads=8) and clears VRT offload bit");
+            free_fn(s);
+        }
+    }
+
+    // 4b. Xe3 Metal 4 16x16x16 Tensor Matmul -> 2048-bit XMX DPAS + XVE FP8 (E4M3FN & E5M2) offload.
+    struct Xe3TensorCase {
+        const char *entry;
+        bool expect_fp8;
+    };
+    const Xe3TensorCase kXe3Tensors[] = {
+        {"mtl4_tensor_matmul2d_f16_kernel",        false},
+        {"mtl4_tensor_matmul2d_bf16_kernel",       false},
+        {"mtl4_tensor_matmul2d_i8_kernel",         false},
+        {"mtl4_tensor_matmul2d_u8_i8_i32_kernel",  false},
+        {"mtl4_tensor_matmul2d_fp8_kernel",        true},
+        {"mtl4_tensor_matmul2d_fp8_e5m2_kernel",   true},
+    };
+    for (const auto &tc : kXe3Tensors) {
+        auto req = make_req(xe3_spec.pci_id, NM_INTEL_STAGE_COMPUTE, 0u, &mtl4_bc, tc.entry, 32u);
+        nm_intel_compiled_shader_v1 *s = nullptr;
+        int rc = compile_fn(&req, &s);
+        check_cond(rc == NM_INTEL_OK && s != nullptr,
+                   (std::string("Xe3/") + tc.entry + " rc==OK").c_str(),
+                   "rc=" + std::to_string(rc));
+        if (rc == NM_INTEL_OK && s) {
+            verify_shader_basics(s, xe3_spec, NM_INTEL_BACKEND_JAY, tc.entry);
+            check_cond(s->uses_systolic == 1u &&
+                       (s->xe3_offload_flags & NM_INTEL_XE3_OFFLOAD_XMX_DPAS) != 0,
+                       (std::string("Xe3/") + tc.entry + " offloads to 2048-bit XMX DPAS").c_str());
+            if (tc.expect_fp8) {
+                check_cond((s->xe3_offload_flags & NM_INTEL_XE3_OFFLOAD_XVE_FP8) != 0,
+                           (std::string("Xe3/") + tc.entry + " activates XVE FP8 dequantization").c_str());
+            }
+            free_fn(s);
+        }
+    }
+
+    // 4c. Xe3 Enhanced Ray Tracing Unit (RTU + hardware BVH trace_ray_intel) offload across CS and FS.
+    {
+        const char *kCsRt[] = {"rt_triangle_query", "rt_bbox_custom_query"};
+        for (const char *entry : kCsRt) {
+            auto req = make_req(xe3_spec.pci_id, NM_INTEL_STAGE_COMPUTE, 0u, &rt_bc, entry, 32u);
+            nm_intel_compiled_shader_v1 *s = nullptr;
+            int rc = compile_fn(&req, &s);
+            check_cond(rc == NM_INTEL_OK && s != nullptr,
+                       (std::string("Xe3/") + entry + " rc==OK").c_str(),
+                       "rc=" + std::to_string(rc));
+            if (rc == NM_INTEL_OK && s) {
+                verify_shader_basics(s, xe3_spec, NM_INTEL_BACKEND_JAY, entry);
+                check_cond(s->ray_query_count >= 1u &&
+                           s->push_sizes[0] == 64u &&
+                           (s->xe3_offload_flags & NM_INTEL_XE3_OFFLOAD_HW_RAYQUERY) != 0,
+                           (std::string("Xe3/") + entry + " offloads to hardware RTU trace_ray_intel").c_str());
+                free_fn(s);
+            }
+        }
+
+        auto fs_req = make_req(xe3_spec.pci_id, NM_INTEL_STAGE_FRAGMENT, 0u, &rt_bc, "shadow_fs", 32u);
+        nm_intel_compiled_shader_v1 *fs_s = nullptr;
+        int fs_rc = compile_fn(&fs_req, &fs_s);
+        check_cond(fs_rc == NM_INTEL_OK && fs_s != nullptr,
+                   "Xe3/shadow_fs fragment ray query rc==OK", "rc=" + std::to_string(fs_rc));
+        if (fs_rc == NM_INTEL_OK && fs_s) {
+            verify_shader_basics(fs_s, xe3_spec, NM_INTEL_BACKEND_JAY, "shadow_fs");
+            check_cond(fs_s->ray_query_count >= 1u &&
+                       (fs_s->xe3_offload_flags & NM_INTEL_XE3_OFFLOAD_HW_RAYQUERY) != 0,
+                       "Xe3/shadow_fs fragment shader offloads ray query to hardware RTU");
+            free_fn(fs_s);
+        }
+    }
+
+    // 4d. Xe3 Jay LSC URB Task/Mesh offload vs non-Xe3 Xe2 BRW Task/Mesh non-interference proof.
+    {
+        auto xe3_task_req = make_req(xe3_spec.pci_id, NM_INTEL_STAGE_TASK, 0u, &mesh_bc, "obj_cull_launch", 32u);
+        nm_intel_compiled_shader_v1 *xe3_task = nullptr;
+        int rc_t3 = compile_fn(&xe3_task_req, &xe3_task);
+        check_cond(rc_t3 == NM_INTEL_OK && xe3_task != nullptr,
+                   "Xe3/obj_cull_launch Task rc==OK", "rc=" + std::to_string(rc_t3));
+        if (rc_t3 == NM_INTEL_OK && xe3_task) {
+            verify_shader_basics(xe3_task, xe3_spec, NM_INTEL_BACKEND_JAY, "obj_cull_launch");
+            check_cond(xe3_task->tue_size_dw > 0u &&
+                       (xe3_task->xe3_offload_flags & NM_INTEL_XE3_OFFLOAD_TASK_MESH_URB) != 0,
+                       "Xe3 Task shader compiles via Jay with TUE URB offload");
+            free_fn(xe3_task);
+        }
+
+        auto xe3_mesh_req = make_req(xe3_spec.pci_id, NM_INTEL_STAGE_MESH, 0u, &mesh_bc, "mesh_tri_basic", 32u);
+        nm_intel_compiled_shader_v1 *xe3_mesh = nullptr;
+        int rc_m3 = compile_fn(&xe3_mesh_req, &xe3_mesh);
+        check_cond(rc_m3 == NM_INTEL_OK && xe3_mesh != nullptr,
+                   "Xe3/mesh_tri_basic Mesh rc==OK", "rc=" + std::to_string(rc_m3));
+        if (rc_m3 == NM_INTEL_OK && xe3_mesh) {
+            verify_shader_basics(xe3_mesh, xe3_spec, NM_INTEL_BACKEND_JAY, "mesh_tri_basic");
+            check_cond(xe3_mesh->mue_size_bytes > 0u &&
+                       xe3_mesh->mue_max_vertices > 0u &&
+                       xe3_mesh->mue_max_primitives > 0u &&
+                       (xe3_mesh->xe3_offload_flags & NM_INTEL_XE3_OFFLOAD_TASK_MESH_URB) != 0,
+                       "Xe3 Mesh shader compiles via Jay with MUE URB offload");
+            free_fn(xe3_mesh);
+        }
+
+        // Verify Xe2 (verx10 == 200) Task/Mesh remains on BRW with 0 Xe3 flags (strictly unaffected!).
+        auto xe2_mesh_req = make_req(xe2_spec.pci_id, NM_INTEL_STAGE_MESH, 0u, &mesh_bc, "mesh_tri_basic", 32u);
+        nm_intel_compiled_shader_v1 *xe2_mesh = nullptr;
+        int rc_m2 = compile_fn(&xe2_mesh_req, &xe2_mesh);
+        check_cond(rc_m2 == NM_INTEL_OK && xe2_mesh != nullptr,
+                   "Xe2/mesh_tri_basic Mesh rc==OK (BRW baseline preserved)", "rc=" + std::to_string(rc_m2));
+        if (rc_m2 == NM_INTEL_OK && xe2_mesh) {
+            verify_shader_basics(xe2_mesh, xe2_spec, NM_INTEL_BACKEND_BRW, "xe2_mesh_brw_unchanged");
+            free_fn(xe2_mesh);
         }
     }
 

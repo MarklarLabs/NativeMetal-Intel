@@ -300,7 +300,7 @@ entry:
   ret void
 }
 
-; 8. Out-of-range VFT location_index (31 >= kGmStageTableSlot) for fail-closed check
+; 8. Out-of-range VFT location_index (31 >= kNmStageTableSlot) for fail-closed check
 define void @rt_vft_bad_slot(ptr addrspace(1) %vft, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
 entry:
   %fn_ptr = call ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) %vft, i32 %tid)
@@ -939,7 +939,7 @@ entry:
 ; 7. rt_vft_dispatch_const0
 !70 = !{ptr @rt_vft_dispatch_const0, !11, !61, !16}
 
-; 8. rt_vft_bad_slot (location_index 31 >= kGmStageTableSlot)
+; 8. rt_vft_bad_slot (location_index 31 >= kNmStageTableSlot)
 !80 = !{ptr @rt_vft_bad_slot, !11, !81, !16}
 !81 = !{!82, !63, !64}
 !82 = !{i32 0, !"air.visible_function_table", !"air.location_index", i32 31, i32 1, !"air.arg_type_name", !"visible_function_table<float(float)>"}

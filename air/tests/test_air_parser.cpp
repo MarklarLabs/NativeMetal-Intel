@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Copyright (c) 2026, Garnet contributors
+// Copyright (c) 2026, NativeMetal contributors
 // Unit tests for zero-LLVM C++20 AIR frontend (MTLB container, LLVM bitcode reader, AIR metadata).
 
-#include "gm_air_metadata.h"
-#include "gm_air_module.h"
-#include "gm_air_to_nir.h"
-#include "gm_bitcode_reader.h"
-#include "gm_mtlb_parser.h"
+#include "nm_air_metadata.h"
+#include "nm_air_module.h"
+#include "nm_air_to_nir.h"
+#include "nm_bitcode_reader.h"
+#include "nm_mtlb_parser.h"
 
 #include <cassert>
 #include <cstdint>
@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-using namespace gm::air;
+using namespace nm::air;
 
 namespace {
 
@@ -886,10 +886,10 @@ void test_upstream_metadata_sgm_and_sha256_two_part() {
     }
 
     // Function constant name buffer must accommodate >96-byte C++-namespaced Metal names.
-    static_assert(sizeof(gm::air::GmAirFuncConstInfo::name) == 256u,
-                  "GmAirFuncConstInfo::name must be 256 bytes");
+    static_assert(sizeof(nm::air::NmAirFuncConstInfo::name) == 256u,
+                  "NmAirFuncConstInfo::name must be 256 bytes");
     {
-        gm::air::GmAirFuncConstInfo fc{};
+        nm::air::NmAirFuncConstInfo fc{};
         const std::string long_name =
             "metal::detail::matmul_kernel_specialization::"
             "long_feature_flag_name_that_exceeds_old_96_byte_buffer_limit_value_0123456789";
@@ -923,16 +923,16 @@ void test_standalone_lowering_fail_closed() {
         }
         assert(saw_capped_load);
     }
-#ifndef GM_AIR_HAS_MESA
+#ifndef NM_AIR_HAS_MESA
     auto bc = build_synthetic_air_bitcode(false, false, false, false);
     AirModule mod;
     std::string err;
     assert(parse_air_bitcode(bc.data(), bc.size(), mod, err));
     assert(parse_air_metadata(mod, err));
-    GmAirCompilerOptions copts{};
-    GmAirLoweringOptions lopts{};
+    NmAirCompilerOptions copts{};
+    NmAirLoweringOptions lopts{};
     auto res = lower_air_to_nir(copts, mod, mod.entries[0], lopts);
-    assert(res.status == GM_AIR_ERR_BACKEND_UNAVAILABLE);
+    assert(res.status == NM_AIR_ERR_BACKEND_UNAVAILABLE);
     assert(res.error_detail.find("UNSUPPORTED(") != std::string::npos);
     std::printf("[PASS] test_standalone_lowering_fail_closed\n");
 #endif

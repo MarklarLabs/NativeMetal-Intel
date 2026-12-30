@@ -14,17 +14,20 @@ TEST_BIN_DBG := $(TEST_BIN_DIR)/test_air_to_intel_e2e_asan
 REL_SO ?= $(abspath ../build-release/libnativemetal_intel.so)
 DBG_SO ?= $(abspath ../build-debug/libnativemetal_intel.so)
 
+BC_TARGETS := \
+	$(BC_DIR)/air_e2e_kernels.bc \
+	$(BC_DIR)/air_simd_matrix.bc \
+	$(BC_DIR)/air_m3_ai_wmma_mtl4.bc \
+	$(BC_DIR)/air_m4a_mesh_tess_tile.bc \
+	$(BC_DIR)/air_m4b_rt.bc
+
 .PHONY: all bc test-release test-debug clean
 
 all: bc $(TEST_BIN) test-release
 
-bc: $(BC_DIR)/air_e2e_kernels.bc $(BC_DIR)/air_simd_matrix.bc
+bc: $(BC_TARGETS)
 
-$(BC_DIR)/air_e2e_kernels.bc: $(FIXTURES_DIR)/air_e2e_kernels.ll
-	@mkdir -p $(BC_DIR)
-	$(LLVM_AS) -o $@ $<
-
-$(BC_DIR)/air_simd_matrix.bc: $(FIXTURES_DIR)/air_simd_matrix.ll
+$(BC_DIR)/%.bc: $(FIXTURES_DIR)/%.ll
 	@mkdir -p $(BC_DIR)
 	$(LLVM_AS) -o $@ $<
 
