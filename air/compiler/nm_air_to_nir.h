@@ -129,14 +129,14 @@ inline constexpr uint32_t kNmStageTableGridSizeBase = 400u;
 inline constexpr uint32_t kNmStageTableTier2HeapCountBase = 412u;
 inline constexpr uint32_t kNmStageTableNumWorkgroupsBase = 416u;
 inline constexpr uint32_t kNmStageTableLocalSizeBase = 432u; /* runtime [tx,ty,tz] for ICB dynamic-WG */
-inline constexpr uint32_t kNmStageTableTotalBytes = 448u;
+inline constexpr uint32_t kNmStageTableTotalBytes = 8192u;
 /* Byte length of each bound buffer, one uint per slot. */
 inline constexpr uint32_t kNmStageTableBufferLengthBase = 512u;
 /* Kernels with stage input: region origin [x,y,z] and size [x,y,z], then the stride of each buffer. */
 inline constexpr uint32_t kNmStageTableStageInputOriginBase = 640u;
 inline constexpr uint32_t kNmStageTableStageInputSizeBase = 652u;
 inline constexpr uint32_t kNmStageTableStageInputStrideBase = 664u;
-/* Graphics-only slots for vertex amplification [[amplification_id]] / [[amplification_count]] (after NGGC viewport [448..463], before log VA [472]). */
+/* Graphics-only slots for vertex amplification [[amplification_id]] / [[amplification_count]] (after FS blend color [448..463], before log VA [472]). */
 inline constexpr uint32_t kNmStageTableAmplificationIdBase = 464u;
 inline constexpr uint32_t kNmStageTableAmplificationCountBase = 468u;
 /* Address of the log buffer of the command buffer, 0 when it has none. All stages. */
@@ -145,10 +145,13 @@ inline constexpr uint32_t kNmStageTableLogBase = 472u;
 inline constexpr uint32_t kNmStageTableSamplePositionsBase = 7168u;
 /* Fragment stage: eight 32-byte image descriptors, the color targets that [[color(n)]] inputs read. */
 inline constexpr uint32_t kNmStageTableColorFetchBase = 7424u;
+/* Dedicated 64-bit RT Curve/Motion sidecar directory VA. */
+inline constexpr uint32_t kNmStageTableRtSidecarBase = 7680u;
 /* What the driver allocates for the table of a graphics stage. */
 inline constexpr uint32_t kNmStageTableAllocBytes = 8192u;
 static_assert(kNmStageTableColorFetchBase >= kNmStageTableSamplePositionsBase + 64u &&
-              kNmStageTableColorFetchBase + 8u * 32u <= kNmStageTableAllocBytes);
+              kNmStageTableColorFetchBase + 8u * 32u <= kNmStageTableAllocBytes &&
+              kNmStageTableRtSidecarBase + 8u <= kNmStageTableAllocBytes);
 inline constexpr uint32_t kNmTexSlotBase = 32u;
 inline constexpr uint32_t kNmSamplerSlotBase = 160u;
 inline constexpr uint32_t kNmInlineSamplerSlotBase = 176u;

@@ -60,6 +60,8 @@ TensorElem slot_elem(const NmAirTensorSlotInfo &slot) {
     case NM_AIR_FC_UINT32: return TensorElem::U32;
     case kNmAirTensorInt4: return TensorElem::I4;
     case kNmAirTensorUint4: return TensorElem::U4;
+    case kNmAirTensorFp8E4M3: return TensorElem::FP8E4M3;
+    case kNmAirTensorFp8E5M2: return TensorElem::FP8E5M2;
     default: return TensorElem::None;
     }
 }

@@ -1430,8 +1430,24 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
             case AirArgKind::IntersectionFunctionTable:
                 if (!bind_rt_arg(arg, tid, av)) return false;
                 break;
-            case AirArgKind::IndirectCommandBuffer:
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "UNSUPPORTED(arg: indirect_command_buffer)");
+            case AirArgKind::IndirectCommandBuffer: {
+                av.is_ptr = true;
+                av.ptr.kind = PtrKind::DeviceBuffer;
+                av.ptr.metal_index = arg.location_index;
+                av.ptr.desc_slot = arg.location_index;
+                av.ptr.buffer_size = 0u;
+                av.ptr.access = arg.access ? arg.access : static_cast<uint32_t>(NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE);
+                av.ptr.address_space = 1u;
+                av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                av.ptr.argbuf_name = arg.arg_name;
+                if (!opts_.bindless) {
+                    b_.shader->info.num_ssbos = std::max(b_.shader->info.num_ssbos,
+                                                         static_cast<uint8_t>(arg.location_index + 1));
+                }
+                mark_compact_slot_used(arg.location_index);
+                record_binding(NM_AIR_BIND_BUFFER_DEVICE, arg, arg.location_index);
+                break;
+            }
             case AirArgKind::Tensor: {
                 // Only direct tensor intrinsics read a descriptor. Local MPP wrappers use the data VA.
                 const NmAirTensorSlotInfo *tensor_slot = find_tensor_slot(arg.location_index);
