@@ -540,8 +540,13 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
     // (+ 32B for pre-XeHP per-thread subgroup_id OR Xe3 RT dispatch globals VA at offset +8B).
     struct intel_push_layout push_layout = {};
     const bool need_pre125_per_thread_sg = (stage == MESA_SHADER_COMPUTE && devinfo.verx10 < 125);
-    push_layout.push_sizes[0] =
-        (need_pre125_per_thread_sg || (is_xe3 && lowered.uses_ray_query_globals)) ? 64 : 32;
+    /* Xe2/Xe3 (GFX_VER >= 20) has 512-bit (64B) GRFs and aligns SBE attributes
+     * after push constants to a 64B GRF boundary; 32B push_sizes[0] misaligns
+     * Jay's fs->deltas UGPR offset by 8 dwords relative to hardware SBE layout. */
+    const bool need_64b_push =
+        (devinfo.ver >= 20) || need_pre125_per_thread_sg ||
+        (is_xe3 && lowered.uses_ray_query_globals);
+    push_layout.push_sizes[0] = need_64b_push ? 64 : 32;
 
     union brw_any_prog_key key = {};
     if (devinfo.verx10 >= 350)
