@@ -540,11 +540,11 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
     // (+ 32B for pre-XeHP per-thread subgroup_id OR Xe3 RT dispatch globals VA at offset +8B).
     struct intel_push_layout push_layout = {};
     const bool need_pre125_per_thread_sg = (stage == MESA_SHADER_COMPUTE && devinfo.verx10 < 125);
-    /* Xe2/Xe3 (GFX_VER >= 20) has 512-bit (64B) GRFs and aligns SBE attributes
+    /* Xe2/Xe3 (GFX_VER >= 20) has 512-bit (64B) GRFs and aligns graphics SBE attributes
      * after push constants to a 64B GRF boundary; 32B push_sizes[0] misaligns
      * Jay's fs->deltas UGPR offset by 8 dwords relative to hardware SBE layout. */
     const bool need_64b_push =
-        (devinfo.ver >= 20) || need_pre125_per_thread_sg ||
+        (devinfo.ver >= 20 && stage != MESA_SHADER_COMPUTE) || need_pre125_per_thread_sg ||
         (is_xe3 && lowered.uses_ray_query_globals);
     push_layout.push_sizes[0] = need_64b_push ? 64 : 32;
 
@@ -586,12 +586,18 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
     uint32_t backend_used = NM_INTEL_BACKEND_BRW;
 
     bool use_jay_final = use_jay;
-    if (use_jay_final && stage == MESA_SHADER_COMPUTE) {
+    const uint8_t xe3_jay_required =
+        NM_INTEL_XE3_OFFLOAD_XMX_DPAS | NM_INTEL_XE3_OFFLOAD_XVE_FP8 |
+        NM_INTEL_XE3_OFFLOAD_HW_RAYQUERY;
+    if (use_jay_final && stage == MESA_SHADER_COMPUTE &&
+        (lowered.xe3_offload_flags & xe3_jay_required) == 0 &&
+        !lowered.uses_ray_query_globals && !nir->info.ray_queries) {
         nir_function_impl *ep_impl = nir_shader_get_entrypoint(nir);
         if (ep_impl) {
             nir_foreach_block(block, ep_impl) {
                 nir_foreach_phi(phi, block) {
-                    if (phi->def.bit_size == 16) {
+                    if (phi->def.bit_size == 16 &&
+                        (phi->def.num_components > 1 || nir->info.workgroup_size_variable)) {
                         use_jay_final = false;
                         break;
                     }
