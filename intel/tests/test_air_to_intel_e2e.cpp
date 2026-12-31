@@ -184,14 +184,34 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    // 1. Fail-closed validation checks.
+    // 1. Fail-closed validation & Clean-Slate v1 ABI layout checks.
     {
+        check_cond(sizeof(nm_intel_rt_blend_state_v1) == 8u && sizeof(nm_intel_pso_spec_v1) == 112u &&
+                   sizeof(nm_intel_compile_req_v1) == 200u && sizeof(nm_intel_compiled_shader_v1) == 272u,
+                   "Clean-Slate v1 ABI POD struct sizes (8/112/200/272B)");
+
         nm_intel_compiled_shader_v1 *s = nullptr;
         check_cond(compile_fn(nullptr, &s) == NM_INTEL_ERR_INVALID_ARG, "null req rejected");
 
         auto bad_ver = make_req(0xB080, NM_INTEL_STAGE_COMPUTE, 0, &e2e_bc, "vec_add_kernel");
         bad_ver.abi_version = 99;
         check_cond(compile_fn(&bad_ver, &s) == NM_INTEL_ERR_INVALID_ARG, "bad abi_version rejected");
+
+        auto bad_sz_small = make_req(0xB080, NM_INTEL_STAGE_COMPUTE, 0, &e2e_bc, "vec_add_kernel");
+        bad_sz_small.struct_size = 80u;
+        check_cond(compile_fn(&bad_sz_small, &s) == NM_INTEL_ERR_INVALID_ARG,
+                   "legacy/undersized struct_size rejected");
+
+        auto bad_sz_large = make_req(0xB080, NM_INTEL_STAGE_COMPUTE, 0, &e2e_bc, "vec_add_kernel");
+        bad_sz_large.struct_size = sizeof(bad_sz_large) + 8u;
+        check_cond(compile_fn(&bad_sz_large, &s) == NM_INTEL_ERR_INVALID_ARG,
+                   "oversized struct_size rejected");
+
+        auto bad_fc = make_req(0xB080, NM_INTEL_STAGE_COMPUTE, 0, &e2e_bc, "vec_add_kernel");
+        bad_fc.func_const_count = 1u;
+        bad_fc.func_consts = nullptr;
+        check_cond(compile_fn(&bad_fc, &s) == NM_INTEL_ERR_INVALID_ARG,
+                   "non-zero func_const_count with null func_consts rejected");
 
         auto bad_pci = make_req(0xDEAD, NM_INTEL_STAGE_COMPUTE, 0, &e2e_bc, "vec_add_kernel");
         check_cond(compile_fn(&bad_pci, &s) == NM_INTEL_ERR_UNSUPPORTED_DEV, "invalid PCI ID rejected");
@@ -496,6 +516,71 @@ int main(int argc, char **argv) {
                        "Xe3/atomic_ro_meta_write_promote_kernel marks RMW+CAS slots writable",
                        "written_buffer_mask=" + std::to_string(s->written_buffer_mask));
             free_fn(s);
+        }
+    }
+
+    // 4f. Clean-Slate v1 ABI TBDR / Tile stage / Non-Uniform TG / Shader-Side Blend metadata checks.
+    {
+        auto tile_req = make_req(xe3_spec.pci_id, NM_INTEL_STAGE_TILE, 0u, &mesh_bc,
+                                 "tile_imageblock_rw", 32u);
+        nm_intel_compiled_shader_v1 *tile_s = nullptr;
+        int tile_rc = compile_fn(&tile_req, &tile_s);
+        check_cond(tile_rc == NM_INTEL_OK && tile_s != nullptr,
+                   "Xe3/tile_imageblock_rw NM_INTEL_STAGE_TILE rc==OK",
+                   "rc=" + std::to_string(tile_rc));
+        if (tile_rc == NM_INTEL_OK && tile_s) {
+            verify_shader_basics(tile_s, xe3_spec, NM_INTEL_BACKEND_JAY, "tile_imageblock_rw");
+            check_cond(tile_s->stage == NM_INTEL_STAGE_TILE,
+                       "tile shader preserves NM_INTEL_STAGE_TILE");
+            check_cond(tile_s->imageblock_stride > 0u,
+                       "tile shader populates imageblock_stride",
+                       "stride=" + std::to_string(tile_s->imageblock_stride));
+            check_cond(tile_s->tile_exec_mode == NM_INTEL_TILE_EXEC_GPGPU_SLM,
+                       "tile shader defaults tile_exec_mode to GPGPU_SLM",
+                       "mode=" + std::to_string(tile_s->tile_exec_mode));
+            free_fn(tile_s);
+        }
+
+        tile_req.pso.tile_exec_mode_hint = NM_INTEL_TILE_EXEC_3D_FAST;
+        nm_intel_compiled_shader_v1 *tile_fast_s = nullptr;
+        int tile_fast_rc = compile_fn(&tile_req, &tile_fast_s);
+        check_cond(tile_fast_rc == NM_INTEL_OK && tile_fast_s != nullptr,
+                   "Xe3/tile_imageblock_rw 3D_FAST hint rc==OK");
+        if (tile_fast_rc == NM_INTEL_OK && tile_fast_s) {
+            check_cond(tile_fast_s->tile_exec_mode == NM_INTEL_TILE_EXEC_3D_FAST,
+                       "tile shader honors NM_INTEL_TILE_EXEC_3D_FAST hint");
+            free_fn(tile_fast_s);
+        }
+
+        auto nutg_req = make_req(xe3_spec.pci_id, NM_INTEL_STAGE_COMPUTE,
+                                 NM_INTEL_REQ_FLAG_NON_UNIFORM_TG, &e2e_bc, "vec_add_kernel", 64u);
+        nm_intel_compiled_shader_v1 *nutg_s = nullptr;
+        int nutg_rc = compile_fn(&nutg_req, &nutg_s);
+        check_cond(nutg_rc == NM_INTEL_OK && nutg_s != nullptr,
+                   "Xe3/vec_add NON_UNIFORM_TG rc==OK");
+        if (nutg_rc == NM_INTEL_OK && nutg_s) {
+            check_cond(nutg_s->uses_non_uniform_tg_guard == 1u,
+                       "NON_UNIFORM_TG sets uses_non_uniform_tg_guard==1");
+            check_cond(nutg_s->tile_exec_mode == NM_INTEL_TILE_EXEC_NONE,
+                       "compute shader reports tile_exec_mode==NONE");
+            free_fn(nutg_s);
+        }
+
+        auto ssb_req = make_req(xe3_spec.pci_id, NM_INTEL_STAGE_FRAGMENT,
+                                NM_INTEL_REQ_FLAG_SHADER_SIDE_BLEND, &mesh_bc, "mesh_frag_color", 0u);
+        ssb_req.num_color_attachments = 1u;
+        ssb_req.pso.sample_count = 1u;
+        nm_intel_compiled_shader_v1 *ssb_s = nullptr;
+        int ssb_rc = compile_fn(&ssb_req, &ssb_s);
+        check_cond(ssb_rc == NM_INTEL_OK && ssb_s != nullptr,
+                   "Xe3/mesh_frag_color SHADER_SIDE_BLEND rc==OK");
+        if (ssb_rc == NM_INTEL_OK && ssb_s) {
+            check_cond(ssb_s->uses_shader_side_blend == 1u,
+                       "SHADER_SIDE_BLEND sets uses_shader_side_blend==1");
+            check_cond(ssb_s->fb_fetch_mask == 0u && ssb_s->fb_fetch_slot_base == 0u &&
+                       ssb_s->uses_pixel_interlock == 0u && ssb_s->tile_exec_mode == NM_INTEL_TILE_EXEC_NONE,
+                       "standard FS reports zero fb_fetch/interlock/tile metadata");
+            free_fn(ssb_s);
         }
     }
 

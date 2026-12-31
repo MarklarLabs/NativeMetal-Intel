@@ -48,6 +48,7 @@ extern "C" {
 #define NM_INTEL_STAGE_FRAGMENT 2U
 #define NM_INTEL_STAGE_TASK     3U
 #define NM_INTEL_STAGE_MESH     4U
+#define NM_INTEL_STAGE_TILE     5U
 
 /* Compile request flags (nm_intel_compile_req_v1.flags) */
 #define NM_INTEL_REQ_FLAG_FORCE_BRW            (1U << 0) /* Bypass Jay on Xe2/Xe3 */
@@ -57,7 +58,9 @@ extern "C" {
 #define NM_INTEL_REQ_FLAG_INTERNAL_ASTC_DECODE (1U << 4) /* Emit ASTC LDR 2D->RGBA8 CS */
 #define NM_INTEL_REQ_FLAG_CAPTURE_DISASM       (1U << 5) /* Populate disasm_ptr text */
 #define NM_INTEL_REQ_FLAG_XE3_NO_VRT           (1U << 6) /* Pin Xe3 VRT to fixed 128 GRFs */
-#define NM_INTEL_REQ_FLAG_HAS_EXT_PTR          (1U << 7) /* reserved0 points to nm_intel_compile_ext_v1 */
+#define NM_INTEL_REQ_FLAG_NON_UNIFORM_TG       (1U << 7) /* Emit partial-threadgroup bounds guard */
+#define NM_INTEL_REQ_FLAG_SHADER_SIDE_BLEND    (1U << 8) /* Lower PSO blend in fragment shader */
+#define NM_INTEL_REQ_FLAG_INTERNAL_ETC2_DECODE (1U << 9) /* Emit ETC2/EAC decode CS */
 
 /* Active Xe3-only (gfx_verx10 == 300) hardware offload bitmask (xe3_offload_flags) */
 #define NM_INTEL_XE3_OFFLOAD_VRT            (1U << 0) /* Dynamic 32..256 GRF VRT quota */
@@ -148,27 +151,56 @@ struct nm_intel_func_const_v1 {
 	uint32_t       reserved;  /* Must be 0 */
 };
 
-struct nm_intel_compile_ext_v1 {
-	uint32_t                             struct_size;      /* sizeof(struct nm_intel_compile_ext_v1) */
-	uint32_t                             func_const_count; /* Count of entries in func_consts[] */
-	const struct nm_intel_func_const_v1 *func_consts;      /* Optional MTLFunctionConstantValues array */
-	uint64_t                             reserved0;        /* Must be 0 */
-};
+#define NM_INTEL_MAX_COLOR_ATTACHMENTS 8U
+
+#define NM_INTEL_FB_FETCH_NONE          0U
+#define NM_INTEL_FB_FETCH_CROSS_DRAW    1U
+#define NM_INTEL_FB_FETCH_SAME_DRAW_PSO 2U
+
+#define NM_INTEL_TILE_EXEC_NONE         0U
+#define NM_INTEL_TILE_EXEC_3D_FAST      1U
+#define NM_INTEL_TILE_EXEC_GPGPU_SLM    2U
+
+struct nm_intel_rt_blend_state_v1 {
+	uint8_t blend_enabled;
+	uint8_t color_write_mask;
+	uint8_t src_rgb_blend;
+	uint8_t dst_rgb_blend;
+	uint8_t rgb_blend_op;
+	uint8_t src_alpha_blend;
+	uint8_t dst_alpha_blend;
+	uint8_t alpha_blend_op;
+}; /* 8 bytes */
+
+struct nm_intel_pso_spec_v1 {
+	uint32_t rt_pixel_format[NM_INTEL_MAX_COLOR_ATTACHMENTS];
+	uint8_t  rt_srgb_mask;
+	uint8_t  fb_fetch_mode;
+	uint8_t  tile_exec_mode_hint;
+	uint8_t  sample_count;
+	uint32_t depth_pixel_format;
+	uint32_t imageblock_size_bytes;
+	uint32_t reserved0;
+	struct nm_intel_rt_blend_state_v1 rt_blend[NM_INTEL_MAX_COLOR_ATTACHMENTS];
+}; /* 112 bytes */
 
 struct nm_intel_compile_req_v1 {
 	uint32_t       abi_version;            /* NM_INTEL_ABI_VERSION */
 	uint32_t       struct_size;            /* sizeof(struct nm_intel_compile_req_v1) */
-	uint32_t       pci_device_id;          /* Intel PCI device ID (e.g. 0xB080 PTL) */
+	uint32_t       pci_device_id;
 	uint32_t       stage;                  /* NM_INTEL_STAGE_* */
 	uint32_t       flags;                  /* NM_INTEL_REQ_FLAG_* */
-	uint32_t       max_threads_per_tg;     /* Optional occupancy cap (0 => default) */
-	const uint8_t *air_data;               /* Raw .metallib or bitcode slice */
-	uint64_t       air_size;               /* Byte length of air_data */
-	const char    *entry_name;             /* Optional UTF-8 function name (NULL => first) */
-	uint64_t       stage_table_gpu_va;     /* Optional hint; Stage Table VA is pushed */
-	uint32_t       override_local_size[3]; /* Runtime threadgroup size when AIR has 0 */
-	uint32_t       num_color_attachments;  /* FS render target count (0 => auto) */
-	uint64_t       reserved0;              /* 0, or const nm_intel_compile_ext_v1* if HAS_EXT_PTR */
+	uint32_t       max_threads_per_tg;
+	const uint8_t *air_data;
+	uint64_t       air_size;
+	const char    *entry_name;
+	uint64_t       stage_table_gpu_va;
+	uint32_t       override_local_size[3];
+	uint32_t       num_color_attachments;
+	uint32_t       func_const_count;
+	uint32_t       reserved0;
+	const struct nm_intel_func_const_v1 *func_consts;
+	struct nm_intel_pso_spec_v1 pso;
 };
 
 struct nm_intel_compiled_shader_v1 {
@@ -266,6 +298,13 @@ struct nm_intel_compiled_shader_v1 {
 	uint8_t  xe3_max_eu_threads;           /* Concurrent EU threads per Xe3 XVE (4..10) */
 	uint8_t  xe3_offload_flags;            /* NM_INTEL_XE3_OFFLOAD_* bitmask */
 
+	uint32_t fb_fetch_mask;
+	uint32_t imageblock_stride;
+	uint32_t fb_fetch_slot_base;
+	uint8_t  uses_pixel_interlock;
+	uint8_t  tile_exec_mode;
+	uint8_t  uses_shader_side_blend;
+	uint8_t  uses_non_uniform_tg_guard;
 	uint64_t reserved2[2];
 };
 
@@ -295,12 +334,20 @@ NM_INTEL_STATIC_ASSERT(sizeof(struct nm_intel_shader_reloc_v1) == 16U,
                        "nm_intel_shader_reloc_v1 size must be 16 bytes");
 NM_INTEL_STATIC_ASSERT(sizeof(struct nm_intel_func_const_v1) == 32U,
                        "nm_intel_func_const_v1 size must be 32 bytes");
-NM_INTEL_STATIC_ASSERT(sizeof(struct nm_intel_compile_ext_v1) == 24U,
-                       "nm_intel_compile_ext_v1 size must be 24 bytes");
-NM_INTEL_STATIC_ASSERT(sizeof(struct nm_intel_compile_req_v1) == 80U,
-                       "nm_intel_compile_req_v1 size must be 80 bytes");
-NM_INTEL_STATIC_ASSERT(sizeof(struct nm_intel_compiled_shader_v1) == 256U,
-                       "nm_intel_compiled_shader_v1 size must be 256 bytes");
+NM_INTEL_STATIC_ASSERT(sizeof(struct nm_intel_rt_blend_state_v1) == 8U,
+                       "nm_intel_rt_blend_state_v1 size must be 8 bytes");
+NM_INTEL_STATIC_ASSERT(sizeof(struct nm_intel_pso_spec_v1) == 112U,
+                       "nm_intel_pso_spec_v1 size must be 112 bytes");
+NM_INTEL_STATIC_ASSERT(offsetof(struct nm_intel_pso_spec_v1, rt_blend) == 48U,
+                       "nm_intel_pso_spec_v1::rt_blend offset");
+NM_INTEL_STATIC_ASSERT(sizeof(struct nm_intel_compile_req_v1) == 200U,
+                       "nm_intel_compile_req_v1 size must be 200 bytes");
+NM_INTEL_STATIC_ASSERT(offsetof(struct nm_intel_compile_req_v1, func_consts) == 80U,
+                       "nm_intel_compile_req_v1::func_consts offset");
+NM_INTEL_STATIC_ASSERT(offsetof(struct nm_intel_compile_req_v1, pso) == 88U,
+                       "nm_intel_compile_req_v1::pso offset");
+NM_INTEL_STATIC_ASSERT(sizeof(struct nm_intel_compiled_shader_v1) == 272U,
+                       "nm_intel_compiled_shader_v1 size must be 272 bytes");
 NM_INTEL_STATIC_ASSERT(offsetof(struct nm_intel_compiled_shader_v1, isa_ptr) == 24U,
                        "nm_intel_compiled_shader_v1::isa_ptr offset");
 NM_INTEL_STATIC_ASSERT(offsetof(struct nm_intel_compiled_shader_v1, relocs) == 64U,
@@ -313,6 +360,12 @@ NM_INTEL_STATIC_ASSERT(offsetof(struct nm_intel_compiled_shader_v1, color_output
                        "nm_intel_compiled_shader_v1::color_outputs_written offset");
 NM_INTEL_STATIC_ASSERT(offsetof(struct nm_intel_compiled_shader_v1, xe3_vrt_reg_blocks) == 236U,
                        "nm_intel_compiled_shader_v1::xe3_vrt_reg_blocks offset");
+NM_INTEL_STATIC_ASSERT(offsetof(struct nm_intel_compiled_shader_v1, fb_fetch_mask) == 240U,
+                       "nm_intel_compiled_shader_v1::fb_fetch_mask offset");
+NM_INTEL_STATIC_ASSERT(offsetof(struct nm_intel_compiled_shader_v1, uses_pixel_interlock) == 252U,
+                       "nm_intel_compiled_shader_v1::uses_pixel_interlock offset");
+NM_INTEL_STATIC_ASSERT(offsetof(struct nm_intel_compiled_shader_v1, reserved2) == 256U,
+                       "nm_intel_compiled_shader_v1::reserved2 offset");
 
 #undef NM_INTEL_STATIC_ASSERT
 

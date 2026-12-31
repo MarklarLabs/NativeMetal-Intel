@@ -127,8 +127,10 @@ bool is_intentional_negative_entry(const std::string &suite_file,
 bool map_air_stage_to_abi(nm::air::AirStage astage, uint32_t &out_abi_stage) {
     switch (astage) {
     case nm::air::AirStage::Compute:
-    case nm::air::AirStage::Tile:
         out_abi_stage = NM_INTEL_STAGE_COMPUTE;
+        return true;
+    case nm::air::AirStage::Tile:
+        out_abi_stage = NM_INTEL_STAGE_TILE;
         return true;
     case nm::air::AirStage::Vertex:
         out_abi_stage = NM_INTEL_STAGE_VERTEX;
@@ -346,7 +348,8 @@ int main(int argc, char **argv) {
                 auto req = make_req(arch.pci_id, abi_stage, 0, bc, ep.func_name.c_str(), wg_x, wg_y, wg_z);
                 int rc = compile_fn(&req, &out);
                 // Multi-simdgroup tensor kernels (execution_simdgroups<2/4/8>) require N * 32 threads.
-                if (rc < 0 && abi_stage == NM_INTEL_STAGE_COMPUTE && ep.reqd_workgroup_size[0] == 0) {
+                if (rc < 0 && (abi_stage == NM_INTEL_STAGE_COMPUTE || abi_stage == NM_INTEL_STAGE_TILE) &&
+                    ep.reqd_workgroup_size[0] == 0) {
                     for (uint32_t try_x : {32u, 64u, 128u, 256u}) {
                         if (try_x == wg_x)
                             continue;
@@ -378,12 +381,19 @@ int main(int argc, char **argv) {
                     continue;
 
                 ++total_arch_compiles;
+                check_cond(out->abi_version == NM_INTEL_ABI_VERSION &&
+                           out->struct_size == sizeof(nm_intel_compiled_shader_v1),
+                           "abi_v1_header_fields", tag);
                 check_cond(out->isa_ptr != nullptr && out->isa_size > 0, "non_empty_isa", tag);
                 check_cond(out->gfx_verx10 == arch.verx10, "verx10_match", tag);
                 check_cond(out->default_simd_width == 8 ||
                            out->default_simd_width == 16 ||
                            out->default_simd_width == 32,
                            "valid_default_simd_width", tag);
+                if (abi_stage == NM_INTEL_STAGE_TILE) {
+                    check_cond(out->tile_exec_mode != NM_INTEL_TILE_EXEC_NONE,
+                               "tile_exec_mode_populated", tag);
+                }
 
                 // Post-tessellation vertex functions route through BRW TES even on Xe2/Xe3.
                 const bool is_post_tess =

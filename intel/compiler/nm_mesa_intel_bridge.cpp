@@ -89,6 +89,7 @@ mesa_shader_stage abi_stage_to_mesa(uint32_t stage, bool &ok) {
     case NM_INTEL_STAGE_FRAGMENT: return MESA_SHADER_FRAGMENT;
     case NM_INTEL_STAGE_TASK:     return MESA_SHADER_TASK;
     case NM_INTEL_STAGE_MESH:     return MESA_SHADER_MESH;
+    case NM_INTEL_STAGE_TILE:     return MESA_SHADER_COMPUTE;
     default:
         ok = false;
         return MESA_SHADER_NONE;
@@ -147,6 +148,8 @@ bool entry_matches_req_stage(nm::air::AirStage astage, uint32_t req_stage) {
     switch (req_stage) {
     case NM_INTEL_STAGE_COMPUTE:
         return astage == nm::air::AirStage::Compute || astage == nm::air::AirStage::Tile;
+    case NM_INTEL_STAGE_TILE:
+        return astage == nm::air::AirStage::Tile;
     case NM_INTEL_STAGE_VERTEX:
         return astage == nm::air::AirStage::Vertex;
     case NM_INTEL_STAGE_FRAGMENT:
@@ -283,7 +286,10 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
     *out_shader = nullptr;
 
     if (req->abi_version != NM_INTEL_ABI_VERSION ||
-        req->struct_size < sizeof(struct nm_intel_compile_req_v1)) {
+        req->struct_size != sizeof(struct nm_intel_compile_req_v1)) {
+        return NM_INTEL_ERR_INVALID_ARG;
+    }
+    if (req->func_const_count > 0 && !req->func_consts) {
         return NM_INTEL_ERR_INVALID_ARG;
     }
 
@@ -397,6 +403,8 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
         lopts.allow_fp16 = true;
         lopts.bindless = true;
         lopts.tier2_argbuf = true;
+        lopts.partial_threadgroups = (req->flags & NM_INTEL_REQ_FLAG_NON_UNIFORM_TG) != 0;
+        lopts.raster_sample_count = req->pso.sample_count ? req->pso.sample_count : 1u;
         lopts.local_size_override[0] = req->override_local_size[0];
         lopts.local_size_override[1] = req->override_local_size[1];
         lopts.local_size_override[2] = req->override_local_size[2];
@@ -431,50 +439,39 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
         lopts.rt_ift_use_remap_table = !mod_ifts.empty();
         lopts.rt_vft_use_remap_table = !mod_vfts.empty();
 
-        if ((req->flags & NM_INTEL_REQ_FLAG_HAS_EXT_PTR) != 0 && req->reserved0 != 0) {
-            const auto *ext = reinterpret_cast<const struct nm_intel_compile_ext_v1 *>(req->reserved0);
-            if (ext->struct_size < sizeof(struct nm_intel_compile_ext_v1)) {
-                ralloc_free(mem_ctx);
-                return NM_INTEL_ERR_INVALID_ARG;
-            }
-            if (ext->func_const_count > 0 && !ext->func_consts) {
-                ralloc_free(mem_ctx);
-                return NM_INTEL_ERR_INVALID_ARG;
-            }
-            for (uint32_t i = 0; i < ext->func_const_count; ++i) {
-                const struct nm_intel_func_const_v1 &in_fc = ext->func_consts[i];
-                if (!in_fc.data || in_fc.data_size == 0 || in_fc.data_size > sizeof(nm::air::NmAirFuncConstBinding::data))
-                    continue;
-                uint32_t resolved_idx = in_fc.index;
-                const nm::air::AirFuncConstMeta *meta_match = nullptr;
-                if (in_fc.name && in_fc.name[0] != '\0') {
-                    for (const auto &mfc : mod.func_constants) {
-                        if (mfc.user_name == in_fc.name) {
-                            resolved_idx = mfc.index;
-                            meta_match = &mfc;
-                            break;
-                        }
-                    }
-                    if (!meta_match)
-                        continue;
-                } else {
-                    for (const auto &mfc : mod.func_constants) {
-                        if (mfc.index == resolved_idx) {
-                            meta_match = &mfc;
-                            break;
-                        }
+        for (uint32_t i = 0; i < req->func_const_count; ++i) {
+            const struct nm_intel_func_const_v1 &in_fc = req->func_consts[i];
+            if (!in_fc.data || in_fc.data_size == 0 || in_fc.data_size > sizeof(nm::air::NmAirFuncConstBinding::data))
+                continue;
+            uint32_t resolved_idx = in_fc.index;
+            const nm::air::AirFuncConstMeta *meta_match = nullptr;
+            if (in_fc.name && in_fc.name[0] != '\0') {
+                for (const auto &mfc : mod.func_constants) {
+                    if (mfc.user_name == in_fc.name) {
+                        resolved_idx = mfc.index;
+                        meta_match = &mfc;
+                        break;
                     }
                 }
-                nm::air::NmAirFuncConstBinding bind = {};
-                bind.index = resolved_idx;
-                bind.type = meta_match ? nm::air::encode_air_fc_type_str(meta_match->type_name)
-                                       : mtl_data_type_to_nm_fc(in_fc.data_type);
-                if (bind.type == 0u)
-                    bind.type = mtl_data_type_to_nm_fc(in_fc.data_type);
-                bind.size = in_fc.data_size;
-                std::memcpy(bind.data, in_fc.data, in_fc.data_size);
-                lopts.func_constants[resolved_idx] = bind;
+                if (!meta_match)
+                    continue;
+            } else {
+                for (const auto &mfc : mod.func_constants) {
+                    if (mfc.index == resolved_idx) {
+                        meta_match = &mfc;
+                        break;
+                    }
+                }
             }
+            nm::air::NmAirFuncConstBinding bind = {};
+            bind.index = resolved_idx;
+            bind.type = meta_match ? nm::air::encode_air_fc_type_str(meta_match->type_name)
+                                   : mtl_data_type_to_nm_fc(in_fc.data_type);
+            if (bind.type == 0u)
+                bind.type = mtl_data_type_to_nm_fc(in_fc.data_type);
+            bind.size = in_fc.data_size;
+            std::memcpy(bind.data, in_fc.data, in_fc.data_size);
+            lopts.func_constants[resolved_idx] = bind;
         }
 
         nm::air::NmAirNirOutput air_out = nm::air::lower_air_to_nir(copts, mod, *ep, lopts);
@@ -841,6 +838,36 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
         }
         out.xe3_offload_flags = xflags;
     }
+
+    out.fb_fetch_mask = air_meta.fb_fetch_mask;
+    out.imageblock_stride = air_meta.imageblock_stride;
+    out.fb_fetch_slot_base = (air_meta.fb_fetch_mask != 0u) ? nm::air::kNmFbFetchSlotBase : 0u;
+    out.uses_pixel_interlock =
+        (stage == MESA_SHADER_FRAGMENT &&
+         (nir->info.fs.pixel_interlock_ordered || nir->info.fs.pixel_interlock_unordered ||
+          nir->info.fs.sample_interlock_ordered || nir->info.fs.sample_interlock_unordered ||
+          (air_meta.fb_fetch_mask != 0u &&
+           req->pso.fb_fetch_mode == NM_INTEL_FB_FETCH_SAME_DRAW_PSO)))
+            ? 1u : 0u;
+    if (req->stage == NM_INTEL_STAGE_TILE || air_meta.is_tile_shader) {
+        if (req->pso.tile_exec_mode_hint == NM_INTEL_TILE_EXEC_3D_FAST ||
+            req->pso.tile_exec_mode_hint == NM_INTEL_TILE_EXEC_GPGPU_SLM) {
+            out.tile_exec_mode = req->pso.tile_exec_mode_hint;
+        } else {
+            out.tile_exec_mode = NM_INTEL_TILE_EXEC_GPGPU_SLM;
+        }
+    } else {
+        out.tile_exec_mode = NM_INTEL_TILE_EXEC_NONE;
+    }
+    out.uses_shader_side_blend =
+        (stage == MESA_SHADER_FRAGMENT &&
+         (req->flags & NM_INTEL_REQ_FLAG_SHADER_SIDE_BLEND) != 0u)
+            ? 1u : 0u;
+    out.uses_non_uniform_tg_guard =
+        (air_meta.has_partial_tg_guard ||
+         ((req->flags & NM_INTEL_REQ_FLAG_NON_UNIFORM_TG) != 0u &&
+          (stage == MESA_SHADER_COMPUTE || req->stage == NM_INTEL_STAGE_TILE)))
+            ? 1u : 0u;
 
     if (req->flags & NM_INTEL_REQ_FLAG_CAPTURE_DISASM) {
         owned->disasm_copy = "/* ISA captured: " + std::to_string(out.isa_size) + " bytes */";
