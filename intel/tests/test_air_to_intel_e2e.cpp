@@ -584,6 +584,47 @@ int main(int argc, char **argv) {
         }
     }
 
+    // 4g. Internal RCS compute shaders: ASTC 14-size, ETC2/EAC, and RCS clear/blit/resolve/copy kernels.
+    {
+        auto compile_internal = [&](const TargetSpec &spec, uint32_t req_flag, const char *entry,
+                                    uint32_t expected_backend, const char *label) {
+            auto req = make_req(spec.pci_id, NM_INTEL_STAGE_COMPUTE, req_flag, nullptr, entry, 0u);
+            nm_intel_compiled_shader_v1 *s = nullptr;
+            int rc = compile_fn(&req, &s);
+            check_cond(rc == NM_INTEL_OK && s != nullptr,
+                       (std::string(label) + " rc==OK").c_str(),
+                       "rc=" + std::to_string(rc));
+            if (rc == NM_INTEL_OK && s) {
+                verify_shader_basics(s, spec, expected_backend, entry);
+                free_fn(s);
+            }
+        };
+
+        compile_internal(xe3_spec, NM_INTEL_REQ_FLAG_INTERNAL_ASTC_DECODE,
+                         "astc_ldr_2d_decode", NM_INTEL_BACKEND_JAY, "Xe3/internal_astc_2d_decode");
+        compile_internal(xe2_spec, NM_INTEL_REQ_FLAG_INTERNAL_ASTC_DECODE,
+                         "astc_ldr_2d_decode", NM_INTEL_BACKEND_JAY, "Xe2/internal_astc_2d_decode");
+        compile_internal(xe3_spec, NM_INTEL_REQ_FLAG_INTERNAL_ETC2_DECODE,
+                         "etc2_eac_decode", NM_INTEL_BACKEND_JAY, "Xe3/internal_etc2_eac_decode");
+        compile_internal(xe2_spec, NM_INTEL_REQ_FLAG_INTERNAL_ETC2_DECODE,
+                         "etc2_eac_decode", NM_INTEL_BACKEND_JAY, "Xe2/internal_etc2_eac_decode");
+
+        const char *kRcsBlitEntries[] = {
+            "gx_rcs_clear_2d",
+            "gx_rcs_blit_2d",
+            "gx_rcs_resolve_msaa",
+            "gx_rcs_copy_buf_to_tex",
+            "gx_rcs_copy_tex_to_buf",
+            "gx_rcs_fill_buf",
+        };
+        for (const char *entry : kRcsBlitEntries) {
+            compile_internal(xe3_spec, NM_INTEL_REQ_FLAG_INTERNAL_RCS_BLIT,
+                             entry, NM_INTEL_BACKEND_JAY, (std::string("Xe3/") + entry).c_str());
+            compile_internal(xe2_spec, NM_INTEL_REQ_FLAG_INTERNAL_RCS_BLIT,
+                             entry, NM_INTEL_BACKEND_JAY, (std::string("Xe2/") + entry).c_str());
+        }
+    }
+
     dlclose(dl);
     std::printf("=== NativeMetal-Intel E2E [%s]: PASS=%d FAIL=%d ===\n", so_path, g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

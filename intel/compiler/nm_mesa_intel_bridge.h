@@ -97,11 +97,27 @@ bool lower_air_nir_for_intel(nir_shader *nir,
                              LoweredStageInfo &out_info,
                              std::string &out_err);
 
-// Builds an internal Compute ASTC LDR 4x4 2D -> RGBA8 decode kernel reading
-// 128-bit blocks from Stage Table buffer slot 0, metadata {width, height, blocks_x, dst_stride}
-// from slot 2, and writing RGBA8 unorm texels to slot 1 (local_size = {8, 8, 1}).
+// Builds an internal Compute ASTC LDR 2D (all 14 block sizes 4x4..12x12) -> RGBA8 decode kernel
+// reading 128-bit blocks from Stage Table buffer slot 0, metadata {width, height, blocks_x,
+// dst_stride, block_w, block_h, dst_mode, flags} from slot 2, and writing RGBA8 unorm texels
+// to linear buffer slot 1 (dst_mode==0) or bindless 2D storage image slot 0 (dst_mode==1).
 nir_shader *build_astc_ldr_4x4_decode_cs(void *mem_ctx,
                                          const struct nir_shader_compiler_options *options,
                                          const struct intel_device_info *devinfo);
+
+// Builds an internal Compute ETC2/EAC (RGB8, RGB8A1, RGBA8, EAC_R11, EAC_RG11) decode kernel
+// writing RGBA8 unorm texels to linear buffer slot 1 (dst_mode==0) or bindless 2D storage
+// image slot 0 (dst_mode==1).
+nir_shader *build_etc2_eac_decode_cs(void *mem_ctx,
+                                     const struct nir_shader_compiler_options *options,
+                                     const struct intel_device_info *devinfo);
+
+// Builds an internal RCS compute shader selected by entry_name:
+//   "gx_rcs_clear_2d", "gx_rcs_blit_2d", "gx_rcs_resolve_msaa",
+//   "gx_rcs_copy_buf_to_tex", "gx_rcs_copy_tex_to_buf", "gx_rcs_fill_buf".
+nir_shader *build_rcs_blit_cs(void *mem_ctx,
+                              const struct nir_shader_compiler_options *options,
+                              const struct intel_device_info *devinfo,
+                              const char *entry_name);
 
 } // namespace nm::intel

@@ -299,7 +299,10 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
         return NM_INTEL_ERR_INVALID_ARG;
 
     const bool is_internal_astc = (req->flags & NM_INTEL_REQ_FLAG_INTERNAL_ASTC_DECODE) != 0;
-    if (!is_internal_astc && (!req->air_data || req->air_size == 0))
+    const bool is_internal_etc2 = (req->flags & NM_INTEL_REQ_FLAG_INTERNAL_ETC2_DECODE) != 0;
+    const bool is_internal_rcs_blit = (req->flags & NM_INTEL_REQ_FLAG_INTERNAL_RCS_BLIT) != 0;
+    const bool is_internal_cs = is_internal_astc || is_internal_etc2 || is_internal_rcs_blit;
+    if (!is_internal_cs && (!req->air_data || req->air_size == 0))
         return NM_INTEL_ERR_INVALID_ARG;
 
     CachedCompiler *cached = get_or_create_compiler(req->pci_device_id);
@@ -324,12 +327,19 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
     const bool allow_systolic_dpas =
         ((req->flags & NM_INTEL_REQ_FLAG_FORCE_FMA_MATRIX) == 0) && devinfo.has_systolic;
 
-    if (is_internal_astc) {
+    if (is_internal_cs) {
         if (stage != MESA_SHADER_COMPUTE) {
             ralloc_free(mem_ctx);
             return NM_INTEL_ERR_INVALID_ARG;
         }
-        nir = nm::intel::build_astc_ldr_4x4_decode_cs(mem_ctx, &compiler->nir_options[stage], &devinfo);
+        if (is_internal_astc) {
+            nir = nm::intel::build_astc_ldr_4x4_decode_cs(mem_ctx, &compiler->nir_options[stage], &devinfo);
+        } else if (is_internal_etc2) {
+            nir = nm::intel::build_etc2_eac_decode_cs(mem_ctx, &compiler->nir_options[stage], &devinfo);
+        } else {
+            nir = nm::intel::build_rcs_blit_cs(mem_ctx, &compiler->nir_options[stage], &devinfo,
+                                               req->entry_name);
+        }
         if (!nir) {
             ralloc_free(mem_ctx);
             return NM_INTEL_ERR_NIR_LOWER;

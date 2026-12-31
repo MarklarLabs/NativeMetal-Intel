@@ -61,6 +61,7 @@ extern "C" {
 #define NM_INTEL_REQ_FLAG_NON_UNIFORM_TG       (1U << 7) /* Emit partial-threadgroup bounds guard */
 #define NM_INTEL_REQ_FLAG_SHADER_SIDE_BLEND    (1U << 8) /* Lower PSO blend in fragment shader */
 #define NM_INTEL_REQ_FLAG_INTERNAL_ETC2_DECODE (1U << 9) /* Emit ETC2/EAC decode CS */
+#define NM_INTEL_REQ_FLAG_INTERNAL_RCS_BLIT    (1U << 10) /* Emit internal RCS clear/blit/resolve CS */
 
 /* Active Xe3-only (gfx_verx10 == 300) hardware offload bitmask (xe3_offload_flags) */
 #define NM_INTEL_XE3_OFFLOAD_VRT            (1U << 0) /* Dynamic 32..256 GRF VRT quota */
