@@ -1,0 +1,17 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Project README & Architecture
+    url: https://github.com/InSnh-Gd/NativeMetal/blob/main/README.md
+    about: Read repository topology, backend-neutral frontend scope, and offline test instructions before opening an issue.
+  - name: AMD Backend Issues (MarklarLabs/NativeMetal-AMD)
+    url: https://github.com/MarklarLabs/NativeMetal-AMD/issues
+    about: Report AMD RDNA / GFX12 ACO lowering, codegen, or meta-shader issues in the AMD backend repository.
+  - name: Intel Backend Issues (MarklarLabs/NativeMetal-Intel)
+    url: https://github.com/MarklarLabs/NativeMetal-Intel/issues
+    about: Report Intel GFX9-Xe3P brw/jay lowering or codegen issues in the Intel backend repository.
+  - name: Security Vulnerability Reporting
+    url: https://github.com/InSnh-Gd/NativeMetal/blob/main/SECURITY.md
+    about: Report parser memory-safety or untrusted bitcode vulnerabilities privately rather than in public issues.
+  - name: Contributing Guide
+    url: https://github.com/InSnh-Gd/NativeMetal/blob/main/CONTRIBUTING.md
+    about: Clean-room rules, upstream preservation policy, and local verification gates.

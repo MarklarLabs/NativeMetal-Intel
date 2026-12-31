@@ -344,6 +344,7 @@ struct NmAirCompilerOptions {
     uint32_t intel_dpas_exec_size = 16u;       // 8 on GFX125 (DG2/ARL-H), 16 on Xe2/Xe3
     bool intel_dpas_has_bf16 = true;           // devinfo.has_bfloat16
     bool use_amd_rt_intrinsics = false;         // false on Intel GFX125+ (emits standard nir_rq_*)
+    bool partial_tg_force_1d_tiles = false;     // true forces [256,1,1] 1D grid tiles on ragged dispatches
 };
 
 /* MTLStepFunction of a kernel's stage input; the values are Metal's. */

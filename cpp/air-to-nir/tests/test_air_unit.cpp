@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Targeted Pass B1 + B2 (v6) unit regression suite directly exercising AirModule -> NIR -> A740 IR3.
+// Targeted unit regression suite directly exercising AirModule -> NIR -> A740 IR3.
 #include "air_to_nir/air_cache_cabi.h"
 #include "air_to_nir/air_to_nir.hpp"
 #include "air_to_nir/air_to_nir_cabi.h"
@@ -8618,7 +8618,7 @@ int main() {
     if (!test_sha256_two_part_parity()) ++failures;
     if (!test_fc_cache_and_v12_cache_key_guards()) ++failures;
     if (!test_air_constant_metadata_and_refl_struct()) ++failures;
-    std::printf("test_air_v6_unit (non-Mesa subset): failures=%d\n", failures);
+    std::printf("test_air_unit (non-Mesa subset): failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
 #else
     struct fd_dev_id dev_id{};
@@ -8975,7 +8975,7 @@ int main() {
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
-    std::printf("test_air_v6_unit: failures=%d\n", failures);
+    std::printf("test_air_unit: failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
 #endif
 }

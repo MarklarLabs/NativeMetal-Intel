@@ -1,0 +1,63 @@
+name: Bug Report
+description: Report a parser crash, bitcode rejection, metadata mismatch, or AIR-to-NIR lowering bug in `air/`.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template for backend-neutral frontend bugs under `air/` (`MTLB`, LLVM/AIR bitcode, metadata, or `AIR -> NIR`).
+        For AMD ACO or Intel brw/jay codegen issues, file the report in `MarklarLabs/NativeMetal-AMD` or `MarklarLabs/NativeMetal-Intel`.
+
+        Never paste decompiler pseudocode, unpublished Apple private headers, or proprietary shaders you do not have rights to share.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Frontend subsystem
+      options:
+        - MTLB / FAT32 container parser (`nm_mtlb_parser`)
+        - LLVM/AIR bitcode reader (`air/compiler/bitcode/`)
+        - AIR metadata & reflection (`nm_air_metadata`)
+        - AIR -> NIR lowering (`air/compiler/air_to_nir/`)
+        - Matrix / tensor / MPP frontend (`nm_air_mpp` / `nm_air_to_nir_*tensor*`)
+        - Ray tracing frontend (`nm_air_to_nir_rt*`)
+        - Tests / CI / Hygiene tooling (`air/tests/`, `air/tools/`)
+    validations:
+      required: true
+
+  - type: input
+    id: commit
+    attributes:
+      label: Commit SHA and toolchain
+      description: Output of `git rev-parse --short HEAD` and host compiler / Mesa version.
+      placeholder: "e.g., 9c5328c, clang 19, Mesa 27"
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproducer
+    attributes:
+      label: Minimal reproducer
+      description: Provide a minimal `.ll` IR fixture, Metal shader snippet, or exact `air/tests` command to reproduce.
+      placeholder: "Minimal LLVM IR / MSL snippet and command line..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Actual vs expected behavior
+      description: Include exact `NmAirStatus` diagnostic, ASan/UBSan trace, or `nir_validate_shader` failure output.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission checklist
+      options:
+        - label: Confirmed the issue is in backend-neutral `air/` rather than an AMD/Intel backend bridge
+          required: true
+        - label: Scrubbed private home paths, usernames, and LAN addresses from attached logs
+          required: true

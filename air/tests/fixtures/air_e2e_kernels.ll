@@ -1,6 +1,6 @@
 ; SPDX-License-Identifier: BSD-2-Clause-Patent
 ; Real LLVM/AIR compute kernels compiled via llvm-as and wrapped in an MTLB
-; archive for end-to-end AIR -> NIR -> ACO GFX1200/GFX1201 verification.
+; archive for end-to-end AIR -> NIR verification.
 
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024"
 target triple = "air64-apple-macosx15.0.0"
@@ -66,7 +66,7 @@ loop.exit:
   ret void
 }
 
-; Kernel 3: Metal simdgroup kernel using air.simd_ballot (must lock GFX12 Wave32!)
+; Kernel 3: Metal simdgroup kernel using air.simd_ballot (must lock SIMD32!)
 define void @simd_ballot_kernel(ptr addrspace(1) readonly %src, ptr addrspace(1) writeonly %dst, i32 %tid, i32 %lane) local_unnamed_addr {
 entry:
   %idx = zext i32 %tid to i64

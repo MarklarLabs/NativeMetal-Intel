@@ -5,6 +5,7 @@
 #include "nm_air_metadata.h"
 #include "nm_air_module.h"
 #include "nm_air_to_nir.h"
+#include "nm_partial_threadgroup.h"
 #include "nm_bitcode_reader.h"
 #include "nm_mtlb_parser.h"
 
@@ -938,6 +939,28 @@ void test_standalone_lowering_fail_closed() {
 #endif
 }
 
+void test_partial_tg_shape_policy() {
+    unsetenv("NM_PARTIAL_TG_1D_TILES");
+    const uint16_t wg2d_16x16[3] = {16u, 16u, 1u};
+    const uint16_t wg2d_8x8[3] = {8u, 8u, 1u};
+    const uint16_t wg1d_64[3] = {64u, 1u, 1u};
+    const uint16_t wg1d_32[3] = {32u, 1u, 1u};
+    const uint16_t wg1d_16[3] = {16u, 1u, 1u};
+
+    assert(nm_partial_tg_keeps_shape(wg2d_16x16, false, 64u));
+    assert(nm_partial_tg_keeps_shape(wg2d_8x8, false, 64u));
+    assert(nm_partial_tg_keeps_shape(wg1d_64, false, 64u));
+    assert(!nm_partial_tg_keeps_shape(wg1d_32, false, 64u));
+    assert(nm_partial_tg_keeps_shape(wg1d_32, false, 32u));
+    assert(!nm_partial_tg_keeps_shape(wg1d_16, false, 32u));
+    assert(!nm_partial_tg_keeps_shape(wg2d_16x16, true, 64u));
+
+    setenv("NM_PARTIAL_TG_1D_TILES", "1", 1);
+    assert(!nm_partial_tg_keeps_shape(wg2d_16x16, false, 64u));
+    unsetenv("NM_PARTIAL_TG_1D_TILES");
+    std::printf("[PASS] test_partial_tg_shape_policy\n");
+}
+
 } // namespace
 
 int main() {
@@ -948,6 +971,7 @@ int main() {
     test_bitcode_type_index_bounds();
     test_upstream_metadata_sgm_and_sha256_two_part();
     test_standalone_lowering_fail_closed();
+    test_partial_tg_shape_policy();
     std::printf("ALL AIR PARSER / BITCODE / METADATA TESTS PASSED!\n");
     return 0;
 }

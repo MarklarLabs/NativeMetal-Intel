@@ -1,5 +1,5 @@
 ; SPDX-License-Identifier: BSD-2-Clause-Patent
-; NativeMetal-AMD AIR fixtures: Object (!air.object), Mesh (!air.mesh 64 & 512 prims),
+; AIR fixtures: Object (!air.object), Mesh (!air.mesh 64 & 512 prims),
 ; Post-Tessellation Vertex (!air.patch triangle & quad), Tile Imageblock (!air.tile),
 ; and paired Fragment shader.
 
@@ -50,7 +50,7 @@ entry:
   ret void
 }
 
-; 3. Metal 512-primitive Mesh shader (!air.mesh -> GFX12 256-primitive split contract)
+; 3. Metal 512-primitive Mesh shader (!air.mesh -> 256-primitive split contract)
 define void @mesh_tri_512(ptr addrspace(3) %mesh_out, i32 %tid) local_unnamed_addr {
 entry:
   call void @air.mesh.set_counts(ptr addrspace(3) %mesh_out, i32 128, i32 512)

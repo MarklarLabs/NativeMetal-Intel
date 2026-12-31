@@ -1,0 +1,14 @@
+# NativeMetal code ownership rules
+# Maintainer review is required for AIR frontend ABI boundaries, bitcode parsing, CI, and governance.
+
+* @InSnh-Gd
+
+# Shared backend-neutral AIR -> NIR frontend
+/air/ @InSnh-Gd
+
+# GitHub governance, workflows, and security policy
+/.github/ @InSnh-Gd
+/CONTRIBUTING.md @InSnh-Gd
+/SECURITY.md @InSnh-Gd
+/AGENTS.md @InSnh-Gd
+/README.md @InSnh-Gd

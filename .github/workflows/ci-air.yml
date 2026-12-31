@@ -1,0 +1,67 @@
+name: air-frontend-ci
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "air/**"
+      - "AGENTS.md"
+      - "README.md"
+      - "CONTRIBUTING.md"
+      - "SECURITY.md"
+      - ".github/workflows/ci-air.yml"
+  push:
+    branches: [main]
+    paths:
+      - "air/**"
+      - "AGENTS.md"
+      - "README.md"
+      - "CONTRIBUTING.md"
+      - "SECURITY.md"
+      - ".github/workflows/ci-air.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: air-frontend-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  air-hygiene-and-tests:
+    name: AIR Hygiene & ASan/UBSan Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Clang, LLVM, and validation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            llvm \
+            make \
+            python3 \
+            python3-yaml \
+            shellcheck
+
+      - name: Validate GitHub YAML files and shell scripts
+        run: |
+          python3 -c '
+          import glob, yaml
+          for path in sorted(glob.glob(".github/**/*.yml", recursive=True)):
+              with open(path, "r", encoding="utf-8") as fh:
+                  yaml.safe_load(fh)
+          print("YAML syntax OK")
+          '
+          shellcheck -S error air/tools/check-hygiene.sh
+
+      - name: Run AIR repository hygiene gate
+        run: bash air/tools/check-hygiene.sh
+
+      - name: Build and run ASan/UBSan AIR parser and bitcode fuzzer
+        run: make -C air/tests -j"$(nproc)" CXX=clang++ all

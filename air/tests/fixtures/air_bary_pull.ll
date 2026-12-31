@@ -219,7 +219,7 @@ entry:
 !104 = !{i32 1, !"air.fragment_input", !"user(locn1)", !"air.interpolation_function", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"h1"}
 !105 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"which"}
 
-; Pull-model sample at arbitrary buffer index (MSAA>1 must fail closed before ACO)
+; Pull-model sample at arbitrary buffer index (MSAA>1 must fail closed before backend codegen)
 !110 = !{ptr @pull_sample_arbitrary_fs, !21, !112}
 !112 = !{!43, !113}
 !113 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"sample"}

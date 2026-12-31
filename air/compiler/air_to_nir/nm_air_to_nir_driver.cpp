@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, UniXNU contributors
 #include "nm_air_to_nir_internal.h"
+#include "../nm_partial_threadgroup.h"
 
 namespace nm::air {
 #ifdef NM_AIR_HAS_MESA
@@ -374,6 +375,11 @@ NmAirNirOutput AirToNirLowerer::run() {
                     if (!partition_oblivious) break;
                 }
             }
+            /* Shared rule with backend partial-threadgroup rewriters. */
+            partition_oblivious = partition_oblivious &&
+                                  !nm_partial_tg_keeps_shape(b_.shader->info.workgroup_size,
+                                                             compiler_opts_.partial_tg_force_1d_tiles,
+                                                             compiler_opts_.default_wave_size);
             meta_.uses_grid_tiles = partition_oblivious;
             meta_.has_partial_tg_guard = true;
             meta_.uses_grid_size = true;
@@ -393,10 +399,6 @@ NmAirNirOutput AirToNirLowerer::run() {
                 meta_.bindings.push_back(vb);
             }
             if (partition_oblivious) {
-                b_.shader->info.workgroup_size[0] = 256u;
-                b_.shader->info.workgroup_size[1] = 1u;
-                b_.shader->info.workgroup_size[2] = 1u;
-                b_.shader->info.workgroup_size_variable = false;
                 meta_.local_size[0] = 256u;
                 meta_.local_size[1] = 1u;
                 meta_.local_size[2] = 1u;

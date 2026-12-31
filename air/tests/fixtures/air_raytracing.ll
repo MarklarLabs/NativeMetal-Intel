@@ -1,11 +1,11 @@
 ; SPDX-License-Identifier: BSD-2-Clause-Patent
-; NativeMetal-AMD AIR Hardware Ray Tracing fixtures:
-;   1. Single-level Triangle Ray Query (HW LDS stack vs SW stack)
+; AIR Hardware Ray Tracing fixtures:
+;   1. Single-level Triangle Ray Query (HW stack vs SW stack)
 ;   2. Bounding-box / Procedural AABB Ray Query (candidate + generate_intersection)
 ;   3. Curve & Motion Ray Query (motion time + curve parameter + one-shot intersector)
 ;   4. Multi-level MLAS Ray Query (instance_id_at_level + instance_level)
-;   5. IFT Dispatch (small inline switch <= 4 vs large ACO indirect call > 4)
-;   6. VFT Dispatch (small inline switch <= 4 vs large ACO indirect call > 4)
+;   5. IFT Dispatch (small inline switch <= 4 vs large indirect call > 4)
+;   6. VFT Dispatch (small inline switch <= 4 vs large indirect call > 4)
 
 target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64"
 target triple = "air64-apple-macosx15.0.0"
@@ -121,7 +121,7 @@ entry:
   ret float %r
 }
 
-; 1. Single-level Triangle Ray Query (GFX12 BVH8 + HW LDS stack)
+; 1. Single-level Triangle Ray Query (BVH + HW stack)
 define void @rt_triangle_query(ptr addrspace(1) %accel, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
 entry:
   %is_null = call i1 @air.acceleration_structure_is_null(ptr addrspace(1) %accel)
@@ -253,7 +253,7 @@ loop.exit:
   ret void
 }
 
-; 5. Intersection Function Table (IFT) Dispatch (tests small inline vs large ACO indirect call)
+; 5. Intersection Function Table (IFT) Dispatch (tests small inline vs large indirect call)
 define void @rt_ift_dispatch(ptr addrspace(1) %accel, ptr addrspace(1) %ift, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
 entry:
   %rq = call ptr @air.ray_query_create.bounding_box()
@@ -277,7 +277,7 @@ done:
   ret void
 }
 
-; 6. Visible Function Table (VFT) Dispatch (tests small inline vs large ACO indirect call)
+; 6. Visible Function Table (VFT) Dispatch (tests small inline vs large indirect call)
 define void @rt_vft_dispatch(ptr addrspace(1) %vft, ptr addrspace(1) writeonly %out_buf, i32 %tid) local_unnamed_addr {
 entry:
   %slot = and i32 %tid, 31
@@ -364,7 +364,7 @@ loop.exit:
   ret <4 x float> %res
 }
 
-; 11. RT03 Slice C: IFT remap BO (AABB custom sphere + triangle any-hit + 0xFFFFFFFE opaque + 0xFFFFFFFF empty/OOB)
+; 11. IFT remap BO (AABB custom sphere + triangle any-hit + 0xFFFFFFFE opaque + 0xFFFFFFFF empty/OOB)
 define { i1, float } @ift_aabb_sphere(<3 x float> %origin, <3 x float> %dir, float %tmin, float %tmax) local_unnamed_addr {
 entry:
   %ox = extractelement <3 x float> %origin, i32 0
@@ -963,7 +963,7 @@ entry:
 !112 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4"}
 !113 = !{i32 1, !"air.acceleration_structure", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"instance_acceleration_structure"}
 
-; 11. RT03 Slice C: IFT remap intersector + intersection functions
+; 11. IFT remap intersector + intersection functions
 !120 = !{ptr @rt_ift_intersector_remap, !11, !51, !16}
 
 !130 = !{ptr @rt_ift_remap_bad_slot, !11, !131, !16}

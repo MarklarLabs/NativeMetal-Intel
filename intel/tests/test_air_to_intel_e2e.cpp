@@ -172,9 +172,9 @@ int main(int argc, char **argv) {
 
     auto e2e_bc = read_file(bc_dir + "/air_e2e_kernels.bc");
     auto simd_mat_bc = read_file(bc_dir + "/air_simd_matrix.bc");
-    auto mtl4_bc = read_file(bc_dir + "/air_m3_ai_wmma_mtl4.bc");
-    auto mesh_bc = read_file(bc_dir + "/air_m4a_mesh_tess_tile.bc");
-    auto rt_bc = read_file(bc_dir + "/air_m4b_rt.bc");
+    auto mtl4_bc = read_file(bc_dir + "/air_wmma_tensor_mtl4.bc");
+    auto mesh_bc = read_file(bc_dir + "/air_mesh_tess_tile.bc");
+    auto rt_bc = read_file(bc_dir + "/air_raytracing.bc");
     auto bind_bc = read_file(bc_dir + "/air_binding_regressions.bc");
     auto tbdr_bc = read_file(bc_dir + "/air_tbdr_emulation.bc");
     check_cond(!e2e_bc.empty() && !simd_mat_bc.empty() &&

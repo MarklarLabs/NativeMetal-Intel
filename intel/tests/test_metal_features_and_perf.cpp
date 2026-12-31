@@ -74,12 +74,12 @@ const char *const kPositiveSuites[] = {
     "air_e2e_kernels.bc",
     "air_icb_compute_commands.bc",
     "air_icb_render_commands.bc",
-    "air_m3_ai_wmma_mtl4.bc",
-    "air_m4a_mesh_tess_tile.bc",
-    "air_m4b_rt.bc",
+    "air_wmma_tensor_mtl4.bc",
+    "air_mesh_tess_tile.bc",
+    "air_raytracing.bc",
     "air_mpp_matmul.bc",
     "air_os_log.bc",
-    "air_section1_intrinsics.bc",
+    "air_core_intrinsics.bc",
     "air_simd_matrix.bc",
     "air_tensor_access.bc",
     "air_tensor_copy_2d.bc",
@@ -109,7 +109,7 @@ bool is_intentional_negative_entry(const std::string &suite_file,
                func_name == "pull_flat_fs" ||
                func_name == "pull_mismatch_fs";
     }
-    if (suite_file == "air_m4b_rt.bc") {
+    if (suite_file == "air_raytracing.bc") {
         // Bare C-ABI single-module compilation has no external host MTLLinkedFunctions
         // float(float) table for direct function-pointer VFT/IFT dispatch entries.
         return func_name == "rt_ift_dispatch" ||
@@ -328,10 +328,10 @@ int main(int argc, char **argv) {
                 }
 
                 // Tensor Cooperative Matrix DPAS / simdgroup=32 requires >= GFX12.5 or FMA fallback;
-                // air_m3_ai_wmma_mtl4 FP8 kernels specifically test Xe3/Xe2/125/Xe3P Metal 4 tensor pipes.
+                // air_wmma_tensor_mtl4 FP8 kernels specifically test Xe3/Xe2/125/Xe3P Metal 4 tensor pipes.
                 if (!arch.supports_mesh_and_rt &&
                     (suite_str.find("tensor") != std::string::npos ||
-                     suite_str == "air_m3_ai_wmma_mtl4.bc" ||
+                     suite_str == "air_wmma_tensor_mtl4.bc" ||
                      suite_str == "air_mpp_matmul.bc")) {
                     continue;
                 }
@@ -368,7 +368,7 @@ int main(int argc, char **argv) {
                 // entries fail closed cleanly with NM_INTEL_ERR_NIR_LOWER.
                 if (arch.verx10 != 300 && rc == NM_INTEL_ERR_NIR_LOWER &&
                     (ep.uses_rt ||
-                     suite_str == "air_m3_ai_wmma_mtl4.bc" ||
+                     suite_str == "air_wmma_tensor_mtl4.bc" ||
                      suite_str == "air_mpp_matmul.bc" ||
                      suite_str.find("tensor") != std::string::npos)) {
                     check_cond(out == nullptr, "non_xe3_xe3only_offload_fail_closed", tag);
@@ -442,7 +442,7 @@ int main(int argc, char **argv) {
 
     // 3a. Multi-Subgroup Xe3 Metal 4 Cooperative Matrix SLM Race-Free Scaling
     {
-        const std::vector<uint8_t> m3_bc = read_file(bc_dir + "/air_m3_ai_wmma_mtl4.bc");
+        const std::vector<uint8_t> m3_bc = read_file(bc_dir + "/air_wmma_tensor_mtl4.bc");
         const std::vector<uint8_t> forms_bc = read_file(bc_dir + "/air_tensor_forms.bc");
         const std::vector<uint8_t> mlp_bc = read_file(bc_dir + "/air_tensor_fused_mlp.bc");
         nm_intel_compiled_shader_v1 *sg1 = nullptr;
@@ -522,19 +522,19 @@ int main(int argc, char **argv) {
     const PerfCase kPerfCases[] = {
         {"CS_VectorAdd_F32",         "air_e2e_kernels.bc",       "vec_add_kernel",                        NM_INTEL_STAGE_COMPUTE,  64,  false},
         {"CS_TexCoherence_Bindless", "air_binding_regressions.bc","tex_coherence_1d_kernel",              NM_INTEL_STAGE_COMPUTE,  64,  false},
-        {"VS_RenderLink",            "air_m4a_mesh_tess_tile.bc","link_vs",                               NM_INTEL_STAGE_VERTEX,   0,   false},
-        {"FS_RenderColor",           "air_m4a_mesh_tess_tile.bc","mesh_frag_color",                       NM_INTEL_STAGE_FRAGMENT, 0,   false},
+        {"VS_RenderLink",            "air_mesh_tess_tile.bc","link_vs",                               NM_INTEL_STAGE_VERTEX,   0,   false},
+        {"FS_RenderColor",           "air_mesh_tess_tile.bc","mesh_frag_color",                       NM_INTEL_STAGE_FRAGMENT, 0,   false},
         {"TES_PostTess_Triangle",    "air_tess_stage_in.bc",     "tri_in",                                NM_INTEL_STAGE_VERTEX,   0,   false},
         {"FS_PullModel_Centroid",    "air_bary_pull.bc",         "pull_centroid_fs",                      NM_INTEL_STAGE_FRAGMENT, 0,   false},
         {"CS_SimdMatrix_F16_MAD",    "air_simd_matrix.bc",       "mul_f16",                               NM_INTEL_STAGE_COMPUTE,  32,  true},
-        {"CS_MTL4_Tensor_FP16_GEMM", "air_m3_ai_wmma_mtl4.bc",   "mtl4_tensor_matmul2d_f16_kernel",       NM_INTEL_STAGE_COMPUTE,  32,  true},
-        {"CS_MTL4_Tensor_FP8_E4M3",  "air_m3_ai_wmma_mtl4.bc",   "mtl4_tensor_matmul2d_fp8_kernel",       NM_INTEL_STAGE_COMPUTE,  32,  true},
+        {"CS_MTL4_Tensor_FP16_GEMM", "air_wmma_tensor_mtl4.bc",   "mtl4_tensor_matmul2d_f16_kernel",       NM_INTEL_STAGE_COMPUTE,  32,  true},
+        {"CS_MTL4_Tensor_FP8_E4M3",  "air_wmma_tensor_mtl4.bc",   "mtl4_tensor_matmul2d_fp8_kernel",       NM_INTEL_STAGE_COMPUTE,  32,  true},
         {"CS_MTL4_Tensor_FP8_E5M2",  "air_tensor_forms.bc",      "v2_e5m2",                               NM_INTEL_STAGE_COMPUTE,  64,  true},
-        {"CS_MTL4_Tensor_INT8_DPAS", "air_m3_ai_wmma_mtl4.bc",   "mtl4_tensor_matmul2d_i8_kernel",        NM_INTEL_STAGE_COMPUTE,  32,  true},
+        {"CS_MTL4_Tensor_INT8_DPAS", "air_wmma_tensor_mtl4.bc",   "mtl4_tensor_matmul2d_i8_kernel",        NM_INTEL_STAGE_COMPUTE,  32,  true},
         {"CS_MTL4_Fused_MLP_4SG",    "air_tensor_fused_mlp.bc",  "fused_mlp_backward",                    NM_INTEL_STAGE_COMPUTE,  128, true},
-        {"CS_RT_Hardware_RayQuery",  "air_m4b_rt.bc",            "rt_triangle_query",                     NM_INTEL_STAGE_COMPUTE,  32,  false},
-        {"TASK_ObjectShader_Xe3Jay", "air_m4a_mesh_tess_tile.bc","obj_cull_launch",                       NM_INTEL_STAGE_TASK,     32,  false},
-        {"MESH_MeshShader_Xe3Jay",   "air_m4a_mesh_tess_tile.bc","mesh_tri_basic",                        NM_INTEL_STAGE_MESH,     32,  false},
+        {"CS_RT_Hardware_RayQuery",  "air_raytracing.bc",            "rt_triangle_query",                     NM_INTEL_STAGE_COMPUTE,  32,  false},
+        {"TASK_ObjectShader_Xe3Jay", "air_mesh_tess_tile.bc","obj_cull_launch",                       NM_INTEL_STAGE_TASK,     32,  false},
+        {"MESH_MeshShader_Xe3Jay",   "air_mesh_tess_tile.bc","mesh_tri_basic",                        NM_INTEL_STAGE_MESH,     32,  false},
     };
 
     std::printf("\n%-26s | %-4s | %-4s | %-6s | %-4s | %-8s | %-6s | %-8s\n",

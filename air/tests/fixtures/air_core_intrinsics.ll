@@ -1,5 +1,5 @@
 ; SPDX-License-Identifier: BSD-2-Clause-Patent
-; Synthetic AIR regression fixture for Section-1 intrinsic lowering:
+; Synthetic AIR regression fixture for core intrinsic lowering:
 ; air.mul_hi.{u,s}.i32, air.fast_asinh.f32, air.fast_acosh.{f32,f16}, air.fast_atanh.f32,
 ; llvm.{usub,uadd,sadd,ssub}.sat.i32, air.quad_shuffle_rotate_{down,up}.f32,
 ; air.simdgroup_async_copy_2d.p3i8.p1i8 + air.{get,is}_null_simdgroup_event + air.wait_simdgroup_events,
@@ -28,7 +28,7 @@ declare void @air.wait_simdgroup_events(i32, ptr) local_unnamed_addr
 
 @sg_tile = internal addrspace(3) global [64 x i32] zeroinitializer, align 4
 
-define void @section1_intrinsics_kernel(ptr addrspace(1) readonly %in, ptr addrspace(1) writeonly %out, i32 %tid, i32 %lane) local_unnamed_addr {
+define void @core_intrinsics_kernel(ptr addrspace(1) readonly %in, ptr addrspace(1) writeonly %out, i32 %tid, i32 %lane) local_unnamed_addr {
 entry:
   %tid64 = zext i32 %tid to i64
   %pin0 = getelementptr inbounds i32, ptr addrspace(1) %in, i64 0
@@ -97,8 +97,8 @@ entry:
 !0 = !{i32 2, i32 8, i32 0}
 !1 = !{!"Metal", i32 3, i32 2, i32 0}
 
-; section1_intrinsics_kernel metadata
-!10 = !{ptr @section1_intrinsics_kernel, !11, !12, !15}
+; core_intrinsics_kernel metadata
+!10 = !{ptr @core_intrinsics_kernel, !11, !12, !15}
 !11 = !{}
 !12 = !{!13, !14, !16, !17}
 !13 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"in"}

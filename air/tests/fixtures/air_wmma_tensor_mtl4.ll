@@ -1,5 +1,5 @@
 ; SPDX-License-Identifier: BSD-2-Clause-Patent
-; Milestone 3 AIR compute kernels: bfloat16 arithmetic/casts/intrinsics,
+; AIR compute kernels: bfloat16 arithmetic/casts/intrinsics,
 ; bounds-safe 8x8 simdgroup_matrix WMMA (f16/bf16/i8), and Metal 4
 ; air.tensor + air.tensor_ops.matmul2d (f16/bf16/fp8/i8).
 
@@ -224,7 +224,7 @@ after_mm:
   ret void
 }
 
-; Kernel 20: Tiled FP32 GEMM with fixed k=0..15 LDS inner loop (tests nir_opt_loop_unroll + ds_read_b128)
+; Kernel 20: Tiled FP32 GEMM with fixed k=0..15 shared-memory inner loop (tests nir_opt_loop_unroll + vectorized shared loads)
 define void @gemm_fp32_tiled_kernel(ptr addrspace(1) readonly %a, ptr addrspace(1) readonly %b, ptr addrspace(1) writeonly %c, <2 x i32> %tid, <2 x i32> %gid) local_unnamed_addr {
 entry:
   %tx = extractelement <2 x i32> %tid, i64 0

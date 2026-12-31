@@ -33,7 +33,7 @@ static void test_commit_wait_submitted_fastpath(id<MTLDevice> dev) {
     @autoreleasepool {
         id<MTLCommandQueue> q = [dev newCommandQueue];
         assert(q != nil);
-        dispatch_queue_t slowQ = dispatch_queue_create("nmv2.r2.slow_sched_cb", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_t slowQ = dispatch_queue_create("nmv2.perf.slow_sched_cb", DISPATCH_QUEUE_SERIAL);
         SEL setCompQ = sel_registerName("setCompletionQueue:");
         if ([q respondsToSelector:setCompQ]) {
             ((void (*)(id, SEL, dispatch_queue_t))objc_msgSend)(q, setCompQ, slowQ);
@@ -258,7 +258,7 @@ static void test_opengl_queue_inline_commit_no_cvwait(id<MTLDevice> dev) {
     }
 }
 
-static void test_r4_completed_handlers_and_non_rt_executor(id<MTLDevice> dev) {
+static void test_completed_handlers_and_non_rt_executor(id<MTLDevice> dev) {
     @autoreleasepool {
         id<MTLCommandQueue> q = [dev newCommandQueue];
         assert(q != nil);
@@ -366,11 +366,11 @@ static void test_r4_completed_handlers_and_non_rt_executor(id<MTLDevice> dev) {
             assert(ecb.status == MTLCommandBufferStatusCompleted);
             assert(ev.signaledValue >= iter);
         }
-        printf("PASS: test_r4_completed_handlers_and_non_rt_executor\n");
+        printf("PASS: test_completed_handlers_and_non_rt_executor\n");
     }
 }
 
-static void test_r7_lazy_cb_collections_and_selective_desc_zeroing(id<MTLDevice> dev) {
+static void test_lazy_cb_collections_and_selective_desc_zeroing(id<MTLDevice> dev) {
     @autoreleasepool {
         id<MTLCommandQueue> q = [dev newCommandQueue];
         assert(q != nil);
@@ -515,7 +515,7 @@ static void test_r7_lazy_cb_collections_and_selective_desc_zeroing(id<MTLDevice>
             [cb waitUntilCompleted];
             assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
         }
-        printf("PASS: test_r7_lazy_cb_collections_and_selective_desc_zeroing\n");
+        printf("PASS: test_lazy_cb_collections_and_selective_desc_zeroing\n");
     }
 }
 
@@ -528,9 +528,9 @@ int main() {
         test_opengl_queue_inline_commit_no_cvwait(dev);
         test_queue_oq_scratch_reuse_and_detach(dev);
         test_compute_encoder_buffer_and_bytes_fastpath(dev);
-        test_r4_completed_handlers_and_non_rt_executor(dev);
-        test_r7_lazy_cb_collections_and_selective_desc_zeroing(dev);
+        test_completed_handlers_and_non_rt_executor(dev);
+        test_lazy_cb_collections_and_selective_desc_zeroing(dev);
     }
-    printf("ALL ROUND-7 NATIVEMETAL ASAN/UBSAN HOST TESTS PASSED\n");
+    printf("ALL NATIVEMETAL PERF HOST ASAN/UBSAN TESTS PASSED\n");
     return 0;
 }

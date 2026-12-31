@@ -298,10 +298,10 @@ def main():
         subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_cache.cpp")] + cache_objs + mesa_libs + ["-o", cache_bin])
         subprocess.check_call([cache_bin, args.boundary_metallib, args.suite_metallib, cache_dir])
 
-        # 6. Targeted Pass B1+B2 (v6) synthetic AIR IR unit tests (ASan/UBSan + nir_validate + live IR3)
-        v6_unit_bin = os.path.join(tmp, "test_air_v6_unit")
-        subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_v6_unit.cpp")] + cache_objs + mesa_libs + ["-o", v6_unit_bin])
-        subprocess.check_call([v6_unit_bin])
+        # 6. Targeted synthetic AIR IR unit tests (ASan/UBSan + nir_validate + live IR3)
+        unit_bin = os.path.join(tmp, "test_air_unit")
+        subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_unit.cpp")] + cache_objs + mesa_libs + ["-o", unit_bin])
+        subprocess.check_call([unit_bin])
 
     print("\nALL AIR -> NIR -> ADRENO 740 IR3 TESTS PASSED!")
     return 0

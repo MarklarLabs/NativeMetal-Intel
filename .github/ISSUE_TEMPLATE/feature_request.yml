@@ -1,0 +1,41 @@
+name: Feature Request
+description: Propose a new Metal / AIR intrinsic, metadata field, or backend-neutral NIR lowering capability in `air/`.
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `InSnh-Gd/NativeMetal` maintains the shared backend-neutral `air/` frontend (`BSD-2-Clause-Patent`) consumed by `MarklarLabs/NativeMetal-AMD` and `MarklarLabs/NativeMetal-Intel`.
+        Contributions must follow strict clean-room rules: no `libLLVM`, no SPIR-V (`libvtn`), no vendor backend headers in `air/`, and no code from incompatible licenses (`GPL-3.0`, `APSL-2.0`, `MITNC`).
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target area
+      options:
+        - MTLB / bitcode parsing
+        - AIR metadata / function constants / reflection
+        - Compute / graphics AIR -> NIR lowering
+        - Mesh / tessellation / tile / ICB lowering
+        - Cooperative matrix / tensor / MPP lowering
+        - Ray tracing lowering
+        - Offline testing / fuzzing / CI
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or missing capability
+      description: What Metal shader construct, AIR intrinsic, or downstream backend requirement is currently missing or rejected?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed backend-neutral design
+      description: Describe the expected `NmAirCompilerOptions` / `NmAirLoweringOptions` / NIR contract and how AMD and Intel backends should parameterize any hardware differences.
+    validations:
+      required: true
