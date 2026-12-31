@@ -62,6 +62,16 @@ extern "C" {
 #define NM_INTEL_REQ_FLAG_SHADER_SIDE_BLEND    (1U << 8) /* Lower PSO blend in fragment shader */
 #define NM_INTEL_REQ_FLAG_INTERNAL_ETC2_DECODE (1U << 9) /* Emit ETC2/EAC decode CS */
 #define NM_INTEL_REQ_FLAG_INTERNAL_RCS_BLIT    (1U << 10) /* Emit internal RCS clear/blit/resolve CS */
+#define NM_INTEL_REQ_FLAG_MESH_PRIM_SPLIT_PASS1 (1U << 11) /* Compile pass 1 ([256..511]) of split mesh shader */
+#define NM_INTEL_REQ_FLAG_INTERNAL_ASTC_HDR_DECODE (1U << 12) /* Emit multi-partition 16-CEM ASTC HDR->RGBA16F CS */
+#define NM_INTEL_REQ_FLAG_INTERNAL_BVH_BUILD   (1U << 13) /* Emit Xe3 64-bit BTD hardware BVH builder CS */
+#define NM_INTEL_REQ_FLAG_INTERNAL_ML_GEMM     (1U << 14) /* Emit Xe3 ML Tensor GEMM compute shader */
+
+/* Auxiliary pass metadata flags (nm_intel_compiled_shader_v1.aux_pass_flags) */
+#define NM_INTEL_AUX_FLAG_NEEDS_MESH_PRIM_SPLIT (1U << 0) /* Mesh shader exceeds 256 primitives; requires pass 0 + pass 1 */
+#define NM_INTEL_AUX_FLAG_MESH_PRIM_SPLIT_PASS1 (1U << 1) /* Binary compiled for mesh split pass 1 ([256..511]) */
+#define NM_INTEL_AUX_FLAG_USES_AMPLIFICATION_ID (1U << 2) /* Shader reads [[amplification_id]] at Stage Table @464 */
+#define NM_INTEL_AUX_FLAG_USES_SAMPLE_POSITIONS (1U << 3) /* Shader reads programmable sample positions at @7168 */
 
 /* Active Xe3-only (gfx_verx10 == 300) hardware offload bitmask (xe3_offload_flags) */
 #define NM_INTEL_XE3_OFFLOAD_VRT            (1U << 0) /* Dynamic 32..256 GRF VRT quota */
@@ -120,20 +130,62 @@ extern "C" {
 	(NM_INTEL_RELOC_EMBEDDED_SAMPLER_HANDLE_BASE + NM_INTEL_MAX_EMBEDDED_SAMPLERS - 1U)
 
 /*
- * Stage Binding Table ABI offsets consumed by lowered Intel NIR shaders.
- * Kept 64-byte cacheline aligned inside the 47-bit Virtual AppleDART window:
- *   [0 .. 255]    : 31 x 64-bit Metal buffer device addresses + slot 31 meta
- *   [256 .. 383]  : 32 x 32-bit bindless RENDER_SURFACE_STATE handles (tex/img)
- *   [384 .. 447]  : 16 x 32-bit Dynamic State SAMPLER_STATE offsets
- *   [448 .. 511]  : Grid dims [3], workgroup counts [3], local size [3], flags
- *   [512 .. 639]  : 32 x 32-bit Metal buffer byte lengths (bounds / get_ssbo_size)
+ * Collision-free 8192-byte Stage Binding Table ABI offsets consumed by lowered
+ * Intel NIR shaders (64-byte cacheline aligned inside the 47-bit AppleDART window):
+ *   [0 .. 247]     : 31 x 64-bit Metal buffer device addresses
+ *   [248 .. 255]   : 64-bit L3 Tile Backing Buffer VA (slot 31 meta)
+ *   [256 .. 383]   : 32 x 32-bit Dynamic Threadgroup Memory offsets
+ *   [384 .. 399]   : Imageblock metadata
+ *   [400 .. 447]   : Grid size [3]@400, Tier-2 heap count@412, NumWorkgroups[3]@416, LocalSize[3]@432
+ *   [448 .. 463]   : FS Shader-Side Blend constant color (4 x float32)
+ *   [464 .. 471]   : AmplificationID@464, AmplificationCount@468
+ *   [472 .. 479]   : 64-bit shader log/printf buffer VA
+ *   [480 .. 487]   : 64-bit RT_DISPATCH_GLOBALS[2] base canonical VA
+ *   [488 .. 511]   : TES instance metadata (instance_id@488, base_instance@492, first_vertex@496)
+ *   [512 .. 639]   : 32 x 32-bit Metal buffer byte lengths
+ *   [640 .. 791]   : Stage input origin[3]@640, size[3]@652, stride[32]@664
+ *   [792 .. 831]   : Bindless Texture/Sampler global heap base handles & counts
+ *   [1024 .. 1535] : 128 x 32-bit bindless RENDER_SURFACE_STATE handles (tex[0..127])
+ *   [1536 .. 1567] : 8 x 32-bit dedicated FB fetch RENDER_SURFACE_STATE handles (color[0..7])
+ *   [1568 .. 1631] : 16 x 32-bit Dynamic State SAMPLER_STATE offsets (direct sampler[0..15], 32B aligned)
+ *   [1632 .. 1695] : 16 x 32-bit Dynamic State SAMPLER_STATE offsets (inline constexpr[0..15], 32B aligned)
+ *   [1728 .. 7167] : Tier-2 Argument Buffer / MTL4ArgumentTable & 20x 272B MTLTensor descriptors
+ *   [7168 .. 7231] : Programmable Sample Positions (8 x float2 = 64B, max 8x MSAA)
+ *   [7424 .. 7679] : Fragment Color Fetch descriptors (8 x 32B)
+ *   [7680 .. 8191] : 64-bit RT Curve/Motion sidecar directory VA@7680 & reserved tail
  */
-#define NM_INTEL_STAGE_TABLE_BUFFER_VA_OFFSET     0U
-#define NM_INTEL_STAGE_TABLE_TEX_HANDLE_OFFSET    256U
-#define NM_INTEL_STAGE_TABLE_SAMPLER_OFF_OFFSET   384U
-#define NM_INTEL_STAGE_TABLE_DISPATCH_META_OFFSET 448U
-#define NM_INTEL_STAGE_TABLE_BUFFER_LEN_OFFSET    512U
-#define NM_INTEL_STAGE_TABLE_TOTAL_BYTES          640U
+#define NM_INTEL_STAGE_TABLE_BUFFER_VA_OFFSET          0U
+#define NM_INTEL_STAGE_TABLE_TILE_BACKING_VA_OFFSET    248U
+#define NM_INTEL_STAGE_TABLE_DYN_TG_OFF_OFFSET         256U
+#define NM_INTEL_STAGE_TABLE_IMAGEBLOCK_OFFSET         384U
+#define NM_INTEL_STAGE_TABLE_DISPATCH_META_OFFSET      400U
+#define NM_INTEL_STAGE_TABLE_NUM_WORKGROUPS_OFFSET     416U
+#define NM_INTEL_STAGE_TABLE_LOCAL_SIZE_OFFSET         432U
+#define NM_INTEL_STAGE_TABLE_BLEND_COLOR_OFFSET        448U
+#define NM_INTEL_STAGE_TABLE_AMPLIFICATION_ID_OFFSET   464U
+#define NM_INTEL_STAGE_TABLE_AMPLIFICATION_CNT_OFFSET  468U
+#define NM_INTEL_STAGE_TABLE_LOG_VA_OFFSET             472U
+#define NM_INTEL_STAGE_TABLE_RT_DISPATCH_GLOBALS_OFF   480U
+#define NM_INTEL_STAGE_TABLE_TES_META_OFFSET           488U
+#define NM_INTEL_STAGE_TABLE_BUFFER_LEN_OFFSET         512U
+#define NM_INTEL_STAGE_TABLE_STAGE_INPUT_OFFSET        640U
+#define NM_INTEL_STAGE_TABLE_BINDLESS_BASE_OFFSET      792U
+#define NM_INTEL_STAGE_TABLE_TEX_HANDLE_OFFSET         1024U
+#define NM_INTEL_STAGE_TABLE_FB_FETCH_HANDLE_OFFSET    1536U
+#define NM_INTEL_STAGE_TABLE_SAMPLER_OFF_OFFSET        1568U
+#define NM_INTEL_STAGE_TABLE_INLINE_SAMPLER_OFF_OFFSET 1632U
+#define NM_INTEL_STAGE_TABLE_TENSOR_DESC_OFFSET        1728U
+#define NM_INTEL_STAGE_TABLE_SAMPLE_POSITIONS_OFFSET   7168U
+#define NM_INTEL_STAGE_TABLE_COLOR_FETCH_OFFSET        7424U
+#define NM_INTEL_STAGE_TABLE_RT_SIDECAR_OFFSET         7680U
+#define NM_INTEL_STAGE_TABLE_TOTAL_BYTES               8192U
+
+/* Stage feature flags packed in nm_intel_compiled_shader_v1.stage_feature_flags */
+#define NM_INTEL_STAGE_FEAT_USES_RAY_QUERY_GLOBALS (1U << 0)
+#define NM_INTEL_STAGE_FEAT_USES_AMPLIFICATION_ID  (1U << 1)
+#define NM_INTEL_STAGE_FEAT_USES_SPARSE_RESIDENCY  (1U << 2)
+#define NM_INTEL_STAGE_FEAT_USES_INLINE_SAMPLER    (1U << 3)
+#define NM_INTEL_STAGE_FEAT_USES_RT_SIDECAR        (1U << 4)
 
 struct nm_intel_shader_reloc_v1 {
 	uint32_t id;       /* NM_INTEL_RELOC_* */
@@ -306,7 +358,11 @@ struct nm_intel_compiled_shader_v1 {
 	uint8_t  tile_exec_mode;
 	uint8_t  uses_shader_side_blend;
 	uint8_t  uses_non_uniform_tg_guard;
-	uint64_t reserved2[2];
+	uint16_t stage_table_used_bytes;       /* Active 64B-aligned upload prefix (640..8192) */
+	uint16_t aux_pass_flags;               /* Auxiliary pass metadata (mesh split, etc.) */
+	uint32_t tensor_desc272_slot_mask;     /* Buffer slots [0..30] requiring 272B MTLTensor desc */
+	uint32_t stage_feature_flags;          /* NM_INTEL_STAGE_FEAT_* bitmask */
+	uint32_t rt_or_icb_meta;               /* Packed RT/ICB auxiliary metadata */
 };
 
 typedef int (*nm_intel_compile_shader_v1_fn)(
@@ -365,8 +421,8 @@ NM_INTEL_STATIC_ASSERT(offsetof(struct nm_intel_compiled_shader_v1, fb_fetch_mas
                        "nm_intel_compiled_shader_v1::fb_fetch_mask offset");
 NM_INTEL_STATIC_ASSERT(offsetof(struct nm_intel_compiled_shader_v1, uses_pixel_interlock) == 252U,
                        "nm_intel_compiled_shader_v1::uses_pixel_interlock offset");
-NM_INTEL_STATIC_ASSERT(offsetof(struct nm_intel_compiled_shader_v1, reserved2) == 256U,
-                       "nm_intel_compiled_shader_v1::reserved2 offset");
+NM_INTEL_STATIC_ASSERT(offsetof(struct nm_intel_compiled_shader_v1, stage_table_used_bytes) == 256U,
+                       "nm_intel_compiled_shader_v1::stage_table_used_bytes offset");
 
 #undef NM_INTEL_STATIC_ASSERT
 
