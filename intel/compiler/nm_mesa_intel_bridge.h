@@ -37,9 +37,11 @@ struct LoweredStageInfo {
     uint32_t live_buffer_mask = 0;
     uint32_t written_buffer_mask = 0;
     uint32_t uav_color_outputs_written = 0;
+    uint32_t stage_feature_flags = 0;
     uint16_t live_tex_count = 0;
     uint16_t live_sampler_count = 0;
     uint16_t lowered_ray_queries = 0;
+    uint16_t stage_table_max_byte = 640u;
     bool uses_sampler = false;
     bool uses_stage_table = false;
     bool uses_ray_query_globals = false;
@@ -131,6 +133,14 @@ nir_shader *build_astc_ldr_4x4_decode_cs(void *mem_ctx,
                                          const struct nir_shader_compiler_options *options,
                                          const struct intel_device_info *devinfo);
 
+// Builds an internal Compute ASTC HDR 2D (all 14 block sizes 4x4..12x12, multi-partition 1..4,
+// 16-CEM HDR + Void-Extent FP16 + LDR->FP16 promotion) -> RGBA16Float decode kernel writing
+// 64-bit packed FP16x4 texels to linear buffer slot 1 (dst_mode==0) or bindless 2D storage
+// image slot 0 (dst_mode==1).
+nir_shader *build_astc_hdr_decode_cs(void *mem_ctx,
+                                     const struct nir_shader_compiler_options *options,
+                                     const struct intel_device_info *devinfo);
+
 // Builds an internal Compute ETC2/EAC (RGB8, RGB8A1, RGBA8, EAC_R11, EAC_RG11) decode kernel
 // writing RGBA8 unorm texels to linear buffer slot 1 (dst_mode==0) or bindless 2D storage
 // image slot 0 (dst_mode==1).
@@ -145,5 +155,18 @@ nir_shader *build_rcs_blit_cs(void *mem_ctx,
                               const struct nir_shader_compiler_options *options,
                               const struct intel_device_info *devinfo,
                               const char *entry_name);
+
+// Builds an internal Xe3 64-bit BTD hardware BVH builder compute shader
+// supporting Triangle BLAS (QuadLeaf), Instance TLAS (128B Xe3 64-bit InstanceLeaf),
+// AABB/Procedural BLAS (ProceduralLeaf), Curves ('RTCV'), and Motion ('RTMG'/'RTMT').
+nir_shader *build_xe3_bvh_build_cs(void *mem_ctx,
+                                   const struct nir_shader_compiler_options *options,
+                                   const struct intel_device_info *devinfo);
+
+// Builds an internal Xe3 ML Tensor GEMM compute shader (C[M,N] = A[M,K] * B[K,N])
+// for MTL4MachineLearningCommandEncoder network/matrix dispatch.
+nir_shader *build_xe3_ml_gemm_cs(void *mem_ctx,
+                                 const struct nir_shader_compiler_options *options,
+                                 const struct intel_device_info *devinfo);
 
 } // namespace nm::intel

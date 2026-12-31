@@ -18,9 +18,9 @@ namespace {
 
 constexpr uint32_t kAirFbFetchSlotBase = 192u;
 // Stage Table slot 31 meta (byte offset 248) holds the 64-bit L3 Tile Backing Buffer VA.
-constexpr uint32_t kStageTableTileBackingVaOffset = 248u;
-// Stage Table blend constant color (4 x float32) inside dispatch-meta block [448..511] (unused by FS).
-constexpr uint32_t kStageTableBlendColorOffset = NM_INTEL_STAGE_TABLE_DISPATCH_META_OFFSET + 32u;
+constexpr uint32_t kStageTableTileBackingVaOffset = NM_INTEL_STAGE_TABLE_TILE_BACKING_VA_OFFSET;
+// Stage Table blend constant color (4 x float32) at [448..463] (dedicated, collision-free with RT @480).
+constexpr uint32_t kStageTableBlendColorOffset = NM_INTEL_STAGE_TABLE_BLEND_COLOR_OFFSET;
 
 // Metal MTLPixelFormat constants relevant to LSC Typed UAV packing / sRGB.
 constexpr uint32_t kMtlFmtR16Float = 25u;

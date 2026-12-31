@@ -51,9 +51,9 @@ CachedCompiler *get_or_create_compiler(uint32_t pci_device_id) {
     std::lock_guard<std::mutex> lock(g_compiler_cache.mu);
     if (!g_compiler_cache.glsl_types_active) {
         glsl_type_singleton_init_or_ref();
+        process_intel_debug_variable();
         g_compiler_cache.glsl_types_active = true;
     }
-    process_intel_debug_variable();
     auto it = g_compiler_cache.entries.find(pci_device_id);
     if (it != g_compiler_cache.entries.end())
         return it->second;
@@ -299,9 +299,12 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
         return NM_INTEL_ERR_INVALID_ARG;
 
     const bool is_internal_astc = (req->flags & NM_INTEL_REQ_FLAG_INTERNAL_ASTC_DECODE) != 0;
+    const bool is_internal_astc_hdr = (req->flags & NM_INTEL_REQ_FLAG_INTERNAL_ASTC_HDR_DECODE) != 0;
     const bool is_internal_etc2 = (req->flags & NM_INTEL_REQ_FLAG_INTERNAL_ETC2_DECODE) != 0;
     const bool is_internal_rcs_blit = (req->flags & NM_INTEL_REQ_FLAG_INTERNAL_RCS_BLIT) != 0;
-    const bool is_internal_cs = is_internal_astc || is_internal_etc2 || is_internal_rcs_blit;
+    const bool is_internal_bvh_build = (req->flags & NM_INTEL_REQ_FLAG_INTERNAL_BVH_BUILD) != 0;
+    const bool is_internal_ml_gemm = (req->flags & NM_INTEL_REQ_FLAG_INTERNAL_ML_GEMM) != 0;
+    const bool is_internal_cs = is_internal_astc || is_internal_astc_hdr || is_internal_etc2 || is_internal_rcs_blit || is_internal_bvh_build || is_internal_ml_gemm;
     if (!is_internal_cs && (!req->air_data || req->air_size == 0))
         return NM_INTEL_ERR_INVALID_ARG;
 
@@ -334,8 +337,14 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
         }
         if (is_internal_astc) {
             nir = nm::intel::build_astc_ldr_4x4_decode_cs(mem_ctx, &compiler->nir_options[stage], &devinfo);
+        } else if (is_internal_astc_hdr) {
+            nir = nm::intel::build_astc_hdr_decode_cs(mem_ctx, &compiler->nir_options[stage], &devinfo);
         } else if (is_internal_etc2) {
             nir = nm::intel::build_etc2_eac_decode_cs(mem_ctx, &compiler->nir_options[stage], &devinfo);
+        } else if (is_internal_bvh_build) {
+            nir = nm::intel::build_xe3_bvh_build_cs(mem_ctx, &compiler->nir_options[stage], &devinfo);
+        } else if (is_internal_ml_gemm) {
+            nir = nm::intel::build_xe3_ml_gemm_cs(mem_ctx, &compiler->nir_options[stage], &devinfo);
         } else {
             nir = nm::intel::build_rcs_blit_cs(mem_ctx, &compiler->nir_options[stage], &devinfo,
                                                req->entry_name);
@@ -414,6 +423,8 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
         lopts.bindless = true;
         lopts.tier2_argbuf = true;
         lopts.partial_threadgroups = (req->flags & NM_INTEL_REQ_FLAG_NON_UNIFORM_TG) != 0;
+        lopts.allow_mesh_prim_split = true;
+        lopts.mesh_prim_pass_index = (req->flags & NM_INTEL_REQ_FLAG_MESH_PRIM_SPLIT_PASS1) ? 1u : 0u;
         lopts.raster_sample_count = req->pso.sample_count ? req->pso.sample_count : 1u;
         lopts.local_size_override[0] = req->override_local_size[0];
         lopts.local_size_override[1] = req->override_local_size[1];
@@ -908,6 +919,51 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
          ((req->flags & NM_INTEL_REQ_FLAG_NON_UNIFORM_TG) != 0u &&
           (stage == MESA_SHADER_COMPUTE || req->stage == NM_INTEL_STAGE_TILE)))
             ? 1u : 0u;
+
+    uint32_t tensor_desc272_mask = 0u;
+    for (const auto &b : air_meta.bindings) {
+        if (b.tensor_kind == nm::air::NM_AIR_TENSOR_SLOT_GPU_DESCRIPTOR_272 &&
+            b.metal_index < 31u) {
+            tensor_desc272_mask |= (1u << b.metal_index);
+        }
+    }
+    uint32_t feat_flags = lowered.stage_feature_flags;
+    if (air_meta.rt_uses_curve || air_meta.rt_uses_motion)
+        feat_flags |= NM_INTEL_STAGE_FEAT_USES_RT_SIDECAR;
+    if (!air_meta.inline_samplers.empty())
+        feat_flags |= NM_INTEL_STAGE_FEAT_USES_INLINE_SAMPLER;
+
+    uint32_t used_bytes = std::max<uint32_t>(640u, lowered.stage_table_max_byte);
+    if (air_meta.uses_stage_input)
+        used_bytes = std::max<uint32_t>(used_bytes, 832u);
+    if (out.live_tex_count > 0u)
+        used_bytes = std::max<uint32_t>(used_bytes,
+                                        NM_INTEL_STAGE_TABLE_TEX_HANDLE_OFFSET +
+                                            static_cast<uint32_t>(out.live_tex_count) * 4u);
+    if (out.fb_fetch_mask != 0u)
+        used_bytes = std::max<uint32_t>(used_bytes, NM_INTEL_STAGE_TABLE_FB_FETCH_HANDLE_OFFSET + 32u);
+    if (out.uses_sampler || out.live_sampler_count > 0u || !air_meta.inline_samplers.empty())
+        used_bytes = std::max<uint32_t>(used_bytes, NM_INTEL_STAGE_TABLE_INLINE_SAMPLER_OFF_OFFSET + 64u);
+    uint16_t aux_flags = 0u;
+    if (air_meta.mesh_requires_prim_split || air_meta.mesh_max_primitives > 256u)
+        aux_flags |= NM_INTEL_AUX_FLAG_NEEDS_MESH_PRIM_SPLIT;
+    if ((req->flags & NM_INTEL_REQ_FLAG_MESH_PRIM_SPLIT_PASS1) != 0u)
+        aux_flags |= NM_INTEL_AUX_FLAG_MESH_PRIM_SPLIT_PASS1;
+    if (lowered.stage_table_max_byte >= NM_INTEL_STAGE_TABLE_SAMPLE_POSITIONS_OFFSET)
+        aux_flags |= NM_INTEL_AUX_FLAG_USES_SAMPLE_POSITIONS;
+    if (tensor_desc272_mask != 0u || air_meta.uses_tier2_heap)
+        used_bytes = std::max<uint32_t>(used_bytes, NM_INTEL_STAGE_TABLE_SAMPLE_POSITIONS_OFFSET);
+    if ((aux_flags & NM_INTEL_AUX_FLAG_USES_SAMPLE_POSITIONS) != 0u)
+        used_bytes = std::max<uint32_t>(used_bytes, NM_INTEL_STAGE_TABLE_SAMPLE_POSITIONS_OFFSET + 64u);
+    if (air_meta.rt_uses_curve || air_meta.rt_uses_motion)
+        used_bytes = NM_INTEL_STAGE_TABLE_TOTAL_BYTES;
+    used_bytes = std::min<uint32_t>((used_bytes + 63u) & ~63u, NM_INTEL_STAGE_TABLE_TOTAL_BYTES);
+
+    out.stage_table_used_bytes = static_cast<uint16_t>(used_bytes);
+    out.aux_pass_flags = aux_flags;
+    out.tensor_desc272_slot_mask = tensor_desc272_mask;
+    out.stage_feature_flags = feat_flags;
+    out.rt_or_icb_meta = air_meta.object_payload_size;
 
     if (req->flags & NM_INTEL_REQ_FLAG_CAPTURE_DISASM) {
         owned->disasm_copy = "/* ISA captured: " + std::to_string(out.isa_size) + " bytes */";
