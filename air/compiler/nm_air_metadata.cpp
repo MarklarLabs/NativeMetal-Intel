@@ -358,7 +358,7 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             if (i < node.operands.size()) {
                 arg.array_type_info_md_id = node.operands[i++];
             }
-        } else if (key == "air.imageblock") {
+        } else if (key == "air.imageblock" || key == "air.imageblock_data") {
             arg.kind = AirArgKind::Imageblock;
         } else if (key == "air.imageblock_data_size") {
             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {

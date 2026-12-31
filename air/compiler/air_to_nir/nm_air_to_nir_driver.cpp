@@ -237,6 +237,13 @@ NmAirNirOutput AirToNirLowerer::run() {
         }
         in_static_init_ = false;
 
+        // Emit ordered pixel interlock entry before ROG/FB-fetch resource accesses.
+        const bool emit_rog_interlock =
+            (stage == MESA_SHADER_FRAGMENT && b_.shader->info.fs.pixel_interlock_ordered);
+        if (emit_rog_interlock) {
+            nir_begin_invocation_interlock(&b_);
+        }
+
         // Bind entry function arguments (buffers, textures, samplers, system values, stage_in)
         // using resolved FC predicates & dynamic [[color(expr)]]/[[texture(expr)]]/[[buffer(expr)]] indices!
         std::unordered_map<uint32_t, AirVal> root_vals;
@@ -254,6 +261,14 @@ NmAirNirOutput AirToNirLowerer::run() {
             out.status = (status_ != NM_AIR_OK) ? status_ : NM_AIR_ERR_NIR_LOWERING_FAILED;
             out.error_detail = err_;
             return out;
+        }
+
+        if (emit_rog_interlock) {
+            nir_function_impl *ep_impl = nir_shader_get_entrypoint(b_.shader);
+            if (ep_impl) {
+                b_.cursor = nir_after_block_before_jump(nir_impl_last_block(ep_impl));
+                nir_end_invocation_interlock(&b_);
+            }
         }
 
         eliminate_redundant_u8_txf_casts();

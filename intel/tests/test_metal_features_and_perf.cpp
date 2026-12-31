@@ -91,6 +91,7 @@ const char *const kPositiveSuites[] = {
     "air_tensor_strided.bc",
     "air_tensor_write_2d.bc",
     "air_tess_stage_in.bc",
+    "air_tbdr_emulation.bc",
 };
 
 const char *const kNegativeSuites[] = {

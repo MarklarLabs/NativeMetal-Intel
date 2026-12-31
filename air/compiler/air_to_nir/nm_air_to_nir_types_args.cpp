@@ -890,13 +890,18 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
             case AirArgKind::Imageblock: {
                 const bool is_tile = (entry_.stage == AirStage::Tile);
                 const bool is_compute = (entry_.stage == AirStage::Compute);
+                const bool is_fragment = (entry_.stage == AirStage::Fragment);
                 const bool explicit_layout = (arg.type_name.find("layout_explicit") != std::string::npos);
                 const bool implicit_layout = (arg.type_name.find("layout_implicit") != std::string::npos);
-                const uint32_t eff_stride =
+                uint32_t eff_stride =
                     explicit_layout
                         ? (arg.type_size ? ((arg.type_size + 7u) & ~7u) : 0u)
                         : (arg.type_size ? arg.type_size : (implicit_layout ? arg.type_align : 0u));
-                if ((!is_compute && !is_tile) || !opts_.bindless || imageblock_stride_ ||
+                if (is_fragment && eff_stride == 0u) {
+                    const uint32_t tsz = cur_mod_->type_size_bytes(tid);
+                    eff_stride = tsz ? ((tsz + 7u) & ~7u) : (arg.type_align ? arg.type_align : 16u);
+                }
+                if ((!is_compute && !is_tile && !is_fragment) || !opts_.bindless || imageblock_stride_ ||
                     !eff_stride || eff_stride > 32768 || arg.address_space > 4 ||
                     (is_compute && !explicit_layout && !implicit_layout)) {
                     return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported imageblock layout or stage");
@@ -905,17 +910,62 @@ bool AirToNirLowerer::bind_single_entry_arg(const AirArgMeta &arg, uint32_t tid,
                 meta_.imageblock_stride = eff_stride;
                 uses_buffer_va_table_ = true;
                 meta_.uses_bindless = true;
-                meta_.uses_shared_mem = true;
-                // air.imageblock_data / read / write / implicit load+store address this LDS imageblock.
+                if (is_compute || is_tile)
+                    meta_.uses_shared_mem = true;
+                // air.imageblock_data / read / write / implicit load+store address this imageblock.
                 // When the LLVM entry parameter is wrapped in struct.metal::_imageblock_base
                 // ({ ptr addrspace(4) }), preserve the 1-field aggregate for extractvalue %0, 0.
+                // For Fragment by-value [[imageblock_data]] structs/vectors, load directly at frag_coord.xy.
+                const bool is_ptr_tid =
+                    (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer);
+                const bool is_wrapper_struct =
+                    (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Struct &&
+                     cur_mod_->types[tid].fields.size() == 1u &&
+                     cur_mod_->types[tid].fields[0] < cur_mod_->types.size() &&
+                     cur_mod_->types[cur_mod_->types[tid].fields[0]].kind == TypeKind::Pointer);
+                if (is_fragment && !is_ptr_tid && !is_wrapper_struct) {
+                    nir_def *fc = nir_load_frag_coord(&b_);
+                    nir_def *px = nir_f2u32(&b_, nir_channels(&b_, fc, 0x3));
+                    nir_def *w = imageblock_parameter(0);
+                    nir_def *h = imageblock_parameter(1);
+                    nir_def *base = imageblock_parameter(2);
+                    nir_def *x = nir_umin(&b_, nir_channel(&b_, px, 0), nir_iadd_imm(&b_, w, -1));
+                    nir_def *y = nir_umin(&b_, nir_channel(&b_, px, 1), nir_iadd_imm(&b_, h, -1));
+                    nir_def *pixel_addr = nir_iadd(
+                        &b_, base, nir_imul_imm(&b_, nir_iadd(&b_, x, nir_imul(&b_, y, w)), imageblock_stride_));
+                    auto load_ib_val = [&](uint32_t ftid, uint32_t field_off) -> AirVal {
+                        AirVal fv;
+                        fv.type_id = ftid;
+                        uint32_t nc = 1, bs = 32;
+                        bool fp = true;
+                        get_vec_info(ftid, nc, bs, fp);
+                        struct _nir_load_shared_indices lidx{};
+                        lidx.align_mul = std::max(1u, bs / 8u);
+                        nir_def *addr = field_off ? nir_iadd_imm(&b_, pixel_addr, field_off) : pixel_addr;
+                        fv.ssa = _nir_build_load_shared(&b_, nc, bs, addr, lidx);
+                        return fv;
+                    };
+                    if (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Struct) {
+                        av.is_agg = true;
+                        uint32_t foff = 0u;
+                        for (uint32_t ftid : cur_mod_->types[tid].fields) {
+                            const uint32_t fsz = cur_mod_->type_size_bytes(ftid);
+                            const uint32_t falign = std::max(1u, std::min(16u, fsz));
+                            foff = (foff + falign - 1u) & ~(falign - 1u);
+                            av.agg.push_back(load_ib_val(ftid, foff));
+                            foff += fsz;
+                        }
+                    } else {
+                        av = load_ib_val(tid, 0u);
+                    }
+                    break;
+                }
                 AirVal ptr_val;
                 ptr_val.is_ptr = true;
                 ptr_val.ptr.kind = PtrKind::ThreadgroupBuffer;
                 ptr_val.ptr.address_space = 4;
                 ptr_val.ptr.byte_offset = nir_imm_int(&b_, 0);
-                if (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Struct &&
-                    cur_mod_->types[tid].fields.size() == 1u) {
+                if (is_wrapper_struct) {
                     ptr_val.type_id = cur_mod_->types[tid].fields[0];
                     av.is_agg = true;
                     av.agg.push_back(std::move(ptr_val));

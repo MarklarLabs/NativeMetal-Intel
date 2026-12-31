@@ -36,12 +36,15 @@ inline bool is_xe3_only(const struct intel_device_info *devinfo) noexcept {
 struct LoweredStageInfo {
     uint32_t live_buffer_mask = 0;
     uint32_t written_buffer_mask = 0;
+    uint32_t uav_color_outputs_written = 0;
     uint16_t live_tex_count = 0;
     uint16_t live_sampler_count = 0;
     uint16_t lowered_ray_queries = 0;
     bool uses_sampler = false;
     bool uses_stage_table = false;
     bool uses_ray_query_globals = false;
+    bool uses_pixel_interlock = false;
+    bool uses_shader_side_blend = false;
     uint8_t xe3_offload_flags = 0;
 };
 
@@ -84,12 +87,35 @@ Xe3VrtQuota xe3_compute_vrt_quota(const struct intel_device_info *devinfo,
                                   uint32_t req_flags,
                                   uint32_t max_threads_per_tg);
 
+// Analyzes a Tile Shader (NM_INTEL_STAGE_TILE) and promotes pure per-pixel tile
+// shaders (or 3D_FAST-hinted barrier-free tile shaders) to MESA_SHADER_FRAGMENT.
+bool intel_analyze_and_promote_tile_shader(nir_shader *nir,
+                                           uint32_t imageblock_stride,
+                                           uint8_t tile_exec_mode_hint,
+                                           uint8_t &out_tile_exec_mode);
+
+// Lowers Fragment-stage Imageblock shared memory intrinsics to L3 Tile Backing Buffer
+// stateless global memory backed by Stage Table slot 31 meta (byte offset 248).
+bool intel_lower_fragment_imageblock_to_l3(nir_shader *nir,
+                                           const struct intel_device_info *devinfo,
+                                           LoweredStageInfo &out_info);
+
+// Lowers Fragment-stage ROG / same-draw FB fetch pixel interlock and NIR Shader-Side
+// Blend / Dual-Source Blend / sRGB / WriteMask / non-native LSC format packing epilogue.
+bool intel_lower_fs_rog_and_shader_side_blend(nir_shader *nir,
+                                              const struct intel_device_info *devinfo,
+                                              const struct nm_intel_compile_req_v1 *req,
+                                              uint32_t fb_fetch_mask,
+                                              LoweredStageInfo &out_info);
+
 // Runs post-AIR NIR cleanup and lowers Stage Binding Table / resource intrinsics
 // into Intel 64-bit stateless global memory accesses (and bindless tex/sampler handles)
 // backed by the 64-bit Stage Table VA pushed at offset 0.
 bool lower_air_nir_for_intel(nir_shader *nir,
                              const struct intel_device_info *devinfo,
                              const struct brw_compiler *compiler,
+                             const struct nm_intel_compile_req_v1 *req,
+                             uint32_t fb_fetch_mask,
                              bool robust_buffer_access,
                              bool allow_systolic_dpas,
                              bool use_jay,

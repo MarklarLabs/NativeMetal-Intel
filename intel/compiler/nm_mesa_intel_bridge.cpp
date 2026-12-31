@@ -504,11 +504,22 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
             force_simd32 = true;
     }
 
+    uint8_t tile_exec_mode = NM_INTEL_TILE_EXEC_NONE;
+    if (req->stage == NM_INTEL_STAGE_TILE || air_meta.is_tile_shader) {
+        if (nm::intel::intel_analyze_and_promote_tile_shader(
+                nir, air_meta.imageblock_stride, req->pso.tile_exec_mode_hint, tile_exec_mode)) {
+            stage = MESA_SHADER_FRAGMENT;
+            nir->options = &compiler->nir_options[MESA_SHADER_FRAGMENT];
+        }
+    }
+
     if (stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_TASK || stage == MESA_SHADER_MESH) {
+        const uint32_t def_x = (tile_exec_mode == NM_INTEL_TILE_EXEC_GPGPU_SLM) ? 16u : 32u;
+        const uint32_t def_y = (tile_exec_mode == NM_INTEL_TILE_EXEC_GPGPU_SLM) ? 16u : 1u;
         if (nir->info.workgroup_size[0] == 0)
-            nir->info.workgroup_size[0] = req->override_local_size[0] ? req->override_local_size[0] : 32u;
+            nir->info.workgroup_size[0] = req->override_local_size[0] ? req->override_local_size[0] : def_x;
         if (nir->info.workgroup_size[1] == 0)
-            nir->info.workgroup_size[1] = req->override_local_size[1] ? req->override_local_size[1] : 1u;
+            nir->info.workgroup_size[1] = req->override_local_size[1] ? req->override_local_size[1] : def_y;
         if (nir->info.workgroup_size[2] == 0)
             nir->info.workgroup_size[2] = req->override_local_size[2] ? req->override_local_size[2] : 1u;
     }
@@ -531,8 +542,8 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
     struct intel_cs_dispatch_params cs_dispatch = {};
     nm::intel::LoweredStageInfo lowered = {};
     std::string lower_err;
-    if (!nm::intel::lower_air_nir_for_intel(nir, &devinfo, compiler, robust, allow_systolic_dpas,
-                                            use_jay,
+    if (!nm::intel::lower_air_nir_for_intel(nir, &devinfo, compiler, req, air_meta.fb_fetch_mask,
+                                            robust, allow_systolic_dpas, use_jay,
                                             stage == MESA_SHADER_COMPUTE ? &cs_dispatch : nullptr,
                                             lowered, lower_err)) {
         if (debug_enabled()) {
@@ -559,8 +570,15 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
     if (devinfo.verx10 >= 350)
         key.base.use_efficient_64bit = true;
     if (stage == MESA_SHADER_FRAGMENT) {
-        key.fs.nr_color_regions = req->num_color_attachments ? req->num_color_attachments : 1u;
-        key.fs.multisample_fbo = INTEL_NEVER;
+        const bool has_hw_color_out =
+            ((nir->info.outputs_written >> FRAG_RESULT_DATA0) & 0xffu) != 0u ||
+            (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR)) != 0u;
+        if (!has_hw_color_out && (lowered.uav_color_outputs_written != 0u || tile_exec_mode == NM_INTEL_TILE_EXEC_3D_FAST)) {
+            key.fs.nr_color_regions = 0u;
+        } else {
+            key.fs.nr_color_regions = req->num_color_attachments ? req->num_color_attachments : 1u;
+        }
+        key.fs.multisample_fbo = (req->pso.sample_count > 1u) ? INTEL_ALWAYS : INTEL_NEVER;
         key.fs.mesh_input = INTEL_NEVER;
         key.fs.provoking_vertex_last = INTEL_NEVER;
         key.fs.alpha_to_coverage = INTEL_NEVER;
@@ -591,6 +609,26 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
 
     const intel_shader_bin *bin = nullptr;
     uint32_t backend_used = NM_INTEL_BACKEND_BRW;
+
+    bool nir_has_wg_barrier = false;
+    if (stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_TASK || stage == MESA_SHADER_MESH) {
+        if (nir_function_impl *wg_impl = nir_shader_get_entrypoint(nir)) {
+            nir_foreach_block(block, wg_impl) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type == nir_instr_type_intrinsic) {
+                        nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                        if (intr->intrinsic == nir_intrinsic_barrier &&
+                            nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP) {
+                            nir_has_wg_barrier = true;
+                            break;
+                        }
+                    }
+                }
+                if (nir_has_wg_barrier)
+                    break;
+            }
+        }
+    }
 
     bool use_jay_final = use_jay;
     const uint8_t xe3_jay_required =
@@ -732,7 +770,7 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
         out.spilled_mask = info.wg.prog_spilled;
         out.prog_offset_16 = info.wg.prog_offset[1];
         out.prog_offset_32 = info.wg.prog_offset[2];
-        out.has_barrier = info.wg.uses_barrier ? 1u : 0u;
+        out.has_barrier = (info.wg.uses_barrier || nir_has_wg_barrier) ? 1u : 0u;
         out.uses_systolic = info.wg.uses_systolic ? 1u : 0u;
         for (int i = 0; i < 3; ++i)
             out.local_size[i] = info.wg.local_size[i];
@@ -819,7 +857,8 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
         out.uses_pos_offset = info.fs.uses_pos_offset ? 1u : 0u;
         out.uses_sampler = lowered.uses_sampler ? 1u : 0u;
         out.color_outputs_written = static_cast<uint32_t>(
-            (nir->info.outputs_written >> FRAG_RESULT_DATA0) & 0xffu);
+            ((nir->info.outputs_written >> FRAG_RESULT_DATA0) & 0xffu) |
+            lowered.uav_color_outputs_written);
         if (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR))
             out.color_outputs_written |= 0x1u;
     }
@@ -854,24 +893,15 @@ extern "C" __attribute__((visibility("default"))) int nm_intel_compile_shader_v1
     out.fb_fetch_slot_base = (air_meta.fb_fetch_mask != 0u) ? nm::air::kNmFbFetchSlotBase : 0u;
     out.uses_pixel_interlock =
         (stage == MESA_SHADER_FRAGMENT &&
-         (nir->info.fs.pixel_interlock_ordered || nir->info.fs.pixel_interlock_unordered ||
-          nir->info.fs.sample_interlock_ordered || nir->info.fs.sample_interlock_unordered ||
-          (air_meta.fb_fetch_mask != 0u &&
-           req->pso.fb_fetch_mode == NM_INTEL_FB_FETCH_SAME_DRAW_PSO)))
+         (lowered.uses_pixel_interlock ||
+          nir->info.fs.pixel_interlock_ordered || nir->info.fs.pixel_interlock_unordered ||
+          nir->info.fs.sample_interlock_ordered || nir->info.fs.sample_interlock_unordered))
             ? 1u : 0u;
-    if (req->stage == NM_INTEL_STAGE_TILE || air_meta.is_tile_shader) {
-        if (req->pso.tile_exec_mode_hint == NM_INTEL_TILE_EXEC_3D_FAST ||
-            req->pso.tile_exec_mode_hint == NM_INTEL_TILE_EXEC_GPGPU_SLM) {
-            out.tile_exec_mode = req->pso.tile_exec_mode_hint;
-        } else {
-            out.tile_exec_mode = NM_INTEL_TILE_EXEC_GPGPU_SLM;
-        }
-    } else {
-        out.tile_exec_mode = NM_INTEL_TILE_EXEC_NONE;
-    }
+    out.tile_exec_mode = tile_exec_mode;
     out.uses_shader_side_blend =
         (stage == MESA_SHADER_FRAGMENT &&
-         (req->flags & NM_INTEL_REQ_FLAG_SHADER_SIDE_BLEND) != 0u)
+         (lowered.uses_shader_side_blend ||
+          (req->flags & NM_INTEL_REQ_FLAG_SHADER_SIDE_BLEND) != 0u))
             ? 1u : 0u;
     out.uses_non_uniform_tg_guard =
         (air_meta.has_partial_tg_guard ||

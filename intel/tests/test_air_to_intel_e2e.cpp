@@ -176,10 +176,12 @@ int main(int argc, char **argv) {
     auto mesh_bc = read_file(bc_dir + "/air_m4a_mesh_tess_tile.bc");
     auto rt_bc = read_file(bc_dir + "/air_m4b_rt.bc");
     auto bind_bc = read_file(bc_dir + "/air_binding_regressions.bc");
+    auto tbdr_bc = read_file(bc_dir + "/air_tbdr_emulation.bc");
     check_cond(!e2e_bc.empty() && !simd_mat_bc.empty() &&
-               !mtl4_bc.empty() && !mesh_bc.empty() && !rt_bc.empty(),
-               "loaded all 5 AIR bitcode test fixtures");
-    if (e2e_bc.empty() || simd_mat_bc.empty() || mtl4_bc.empty() || mesh_bc.empty() || rt_bc.empty()) {
+               !mtl4_bc.empty() && !mesh_bc.empty() && !rt_bc.empty() && !tbdr_bc.empty(),
+               "loaded all 6 AIR bitcode test fixtures");
+    if (e2e_bc.empty() || simd_mat_bc.empty() || mtl4_bc.empty() ||
+        mesh_bc.empty() || rt_bc.empty() || tbdr_bc.empty()) {
         dlclose(dl);
         return 1;
     }
@@ -581,6 +583,255 @@ int main(int argc, char **argv) {
                        ssb_s->uses_pixel_interlock == 0u && ssb_s->tile_exec_mode == NM_INTEL_TILE_EXEC_NONE,
                        "standard FS reports zero fb_fetch/interlock/tile metadata");
             free_fn(ssb_s);
+        }
+    }
+
+    // 4f-2. Xe3 TBDR emulation: Cross-draw FB fetch, Same-draw FB fetch + ROG interlock,
+    //       NIR FS Shader-Side Blend / Dual-Source Blend / sRGB / WriteMask / format packing,
+    //       Fragment-stage Imageblock, and two-tier Tile Shader (3D fast path + GPGPU SLM).
+    {
+        const TargetSpec &dg2_spec = kTargets[5];
+
+        // (a) Cross-draw Framebuffer Fetch metadata ([[color(0)]] + [[color(2)]]).
+        for (const auto &cfg : std::vector<std::pair<const TargetSpec *, uint32_t>>{
+                 {&xe3_spec, 0u},
+                 {&xe3_spec, NM_INTEL_REQ_FLAG_FORCE_BRW},
+                 {&xe2_spec, 0u},
+                 {&dg2_spec, 0u}}) {
+            auto req = make_req(cfg.first->pci_id, NM_INTEL_STAGE_FRAGMENT, cfg.second,
+                                &tbdr_bc, "fs_cross_draw_fb_fetch", 0u);
+            req.num_color_attachments = 3u;
+            req.pso.fb_fetch_mode = NM_INTEL_FB_FETCH_CROSS_DRAW;
+            req.pso.sample_count = 1u;
+            nm_intel_compiled_shader_v1 *s = nullptr;
+            int rc = compile_fn(&req, &s);
+            const uint32_t exp_be = (cfg.second & NM_INTEL_REQ_FLAG_FORCE_BRW)
+                                        ? NM_INTEL_BACKEND_BRW
+                                        : cfg.first->expected_backend;
+            check_cond(rc == NM_INTEL_OK && s != nullptr,
+                       (std::string(cfg.first->name) + "/fs_cross_draw_fb_fetch rc==OK").c_str(),
+                       "rc=" + std::to_string(rc));
+            if (rc == NM_INTEL_OK && s) {
+                verify_shader_basics(s, *cfg.first, exp_be, "fs_cross_draw_fb_fetch");
+                check_cond(s->fb_fetch_mask == 0x5u,
+                           "cross-draw FB fetch reports fb_fetch_mask==0x5 (RT0+RT2)",
+                           "mask=" + std::to_string(s->fb_fetch_mask));
+                check_cond(s->fb_fetch_slot_base == 192u,
+                           "cross-draw FB fetch reports fb_fetch_slot_base==192",
+                           "base=" + std::to_string(s->fb_fetch_slot_base));
+                check_cond(s->uses_pixel_interlock == 0u && s->uses_shader_side_blend == 0u,
+                           "cross-draw FB fetch keeps interlock==0 and shader_side_blend==0");
+                check_cond((s->color_outputs_written & 0x1u) != 0u,
+                           "cross-draw FB fetch writes color attachment 0");
+                free_fn(s);
+            }
+        }
+
+        // (b) Same-draw FB fetch with Shader-Side Blend + sRGB + WriteMask -> interlock + LSC UAV.
+        for (uint32_t flag_extra : {0u, NM_INTEL_REQ_FLAG_FORCE_BRW}) {
+            auto req = make_req(xe3_spec.pci_id, NM_INTEL_STAGE_FRAGMENT, flag_extra,
+                                &tbdr_bc, "fs_cross_draw_fb_fetch", 0u);
+            req.num_color_attachments = 3u;
+            req.pso.fb_fetch_mode = NM_INTEL_FB_FETCH_SAME_DRAW_PSO;
+            req.pso.sample_count = 1u;
+            req.pso.rt_pixel_format[0] = 81u; // MTLPixelFormatBGRA8Unorm_sRGB
+            req.pso.rt_srgb_mask = 0x1u;
+            req.pso.rt_blend[0].blend_enabled = 1u;
+            req.pso.rt_blend[0].color_write_mask = 0xEu; // RGB only (R=8,G=4,B=2)
+            req.pso.rt_blend[0].src_rgb_blend = 4u;      // SourceAlpha
+            req.pso.rt_blend[0].dst_rgb_blend = 5u;      // OneMinusSourceAlpha
+            req.pso.rt_blend[0].rgb_blend_op = 0u;       // Add
+            req.pso.rt_blend[0].src_alpha_blend = 1u;    // One
+            req.pso.rt_blend[0].dst_alpha_blend = 5u;    // OneMinusSourceAlpha
+            req.pso.rt_blend[0].alpha_blend_op = 0u;     // Add
+            nm_intel_compiled_shader_v1 *s = nullptr;
+            int rc = compile_fn(&req, &s);
+            const uint32_t exp_be = flag_extra ? NM_INTEL_BACKEND_BRW : NM_INTEL_BACKEND_JAY;
+            check_cond(rc == NM_INTEL_OK && s != nullptr,
+                       flag_extra ? "Xe3-BRW/same_draw_fb_fetch rc==OK"
+                                  : "Xe3-Jay/same_draw_fb_fetch rc==OK",
+                       "rc=" + std::to_string(rc));
+            if (rc == NM_INTEL_OK && s) {
+                verify_shader_basics(s, xe3_spec, exp_be, "fs_same_draw_fb_fetch");
+                check_cond(s->uses_pixel_interlock == 1u,
+                           "same-draw FB fetch sets uses_pixel_interlock==1");
+                check_cond(s->uses_shader_side_blend == 1u,
+                           "same-draw FB fetch sets uses_shader_side_blend==1");
+                check_cond(s->fb_fetch_mask == 0x5u && s->fb_fetch_slot_base == 192u,
+                           "same-draw FB fetch preserves fb_fetch_mask==0x5 and slot_base==192");
+                check_cond(s->has_side_effects == 1u,
+                           "same-draw FB fetch UAV write marks has_side_effects==1");
+                check_cond((s->color_outputs_written & 0x1u) != 0u,
+                           "same-draw FB fetch preserves color_outputs_written bit 0");
+                free_fn(s);
+            }
+        }
+
+        // (c) Raster Order Group ([[raster_order_group(0)]]) interlock + ordered buffer RMW.
+        for (uint32_t flag_extra : {0u, NM_INTEL_REQ_FLAG_FORCE_BRW}) {
+            auto req = make_req(xe3_spec.pci_id, NM_INTEL_STAGE_FRAGMENT, flag_extra,
+                                &tbdr_bc, "fs_rog_interlock", 0u);
+            req.num_color_attachments = 1u;
+            req.pso.sample_count = 1u;
+            req.pso.rt_pixel_format[0] = 70u; // MTLPixelFormatRGBA8Unorm
+            req.pso.rt_blend[0].color_write_mask = 0xFu;
+            nm_intel_compiled_shader_v1 *s = nullptr;
+            int rc = compile_fn(&req, &s);
+            const uint32_t exp_be = flag_extra ? NM_INTEL_BACKEND_BRW : NM_INTEL_BACKEND_JAY;
+            check_cond(rc == NM_INTEL_OK && s != nullptr,
+                       flag_extra ? "Xe3-BRW/fs_rog_interlock rc==OK"
+                                  : "Xe3-Jay/fs_rog_interlock rc==OK",
+                       "rc=" + std::to_string(rc));
+            if (rc == NM_INTEL_OK && s) {
+                verify_shader_basics(s, xe3_spec, exp_be, "fs_rog_interlock");
+                check_cond(s->uses_pixel_interlock == 1u,
+                           "ROG fragment shader sets uses_pixel_interlock==1");
+                check_cond(s->fb_fetch_mask == 0x1u && s->fb_fetch_slot_base == 192u,
+                           "ROG fragment shader reports fb_fetch_mask==0x1 and slot_base==192");
+                check_cond(s->has_side_effects == 1u,
+                           "ROG fragment shader marks has_side_effects==1");
+                free_fn(s);
+            }
+        }
+
+        // (d) NIR FS Shader-Side Blend epilogue: Dual-Source Blend, BlendColor, sRGB, RGB10A2, WriteMask=0.
+        {
+            auto req = make_req(xe3_spec.pci_id, NM_INTEL_STAGE_FRAGMENT,
+                                NM_INTEL_REQ_FLAG_SHADER_SIDE_BLEND,
+                                &tbdr_bc, "fs_dual_src_blend", 0u);
+            req.num_color_attachments = 1u;
+            req.pso.sample_count = 1u;
+            req.pso.rt_pixel_format[0] = 90u; // MTLPixelFormatRGB10A2Unorm
+            req.pso.rt_blend[0].blend_enabled = 1u;
+            req.pso.rt_blend[0].color_write_mask = 0xFu;
+            req.pso.rt_blend[0].src_rgb_blend = 15u;   // Source1Color
+            req.pso.rt_blend[0].dst_rgb_blend = 16u;   // OneMinusSource1Color
+            req.pso.rt_blend[0].rgb_blend_op = 0u;     // Add
+            req.pso.rt_blend[0].src_alpha_blend = 17u; // Source1Alpha
+            req.pso.rt_blend[0].dst_alpha_blend = 18u; // OneMinusSource1Alpha
+            req.pso.rt_blend[0].alpha_blend_op = 1u;   // Subtract
+            nm_intel_compiled_shader_v1 *s = nullptr;
+            int rc = compile_fn(&req, &s);
+            check_cond(rc == NM_INTEL_OK && s != nullptr,
+                       "Xe3/fs_dual_src_blend shader-side blend rc==OK",
+                       "rc=" + std::to_string(rc));
+            if (rc == NM_INTEL_OK && s) {
+                verify_shader_basics(s, xe3_spec, NM_INTEL_BACKEND_JAY, "fs_dual_src_blend");
+                check_cond(s->uses_shader_side_blend == 1u,
+                           "dual-source shader-side blend sets uses_shader_side_blend==1");
+                check_cond(s->has_side_effects == 1u,
+                           "dual-source shader-side blend writes via LSC UAV");
+                free_fn(s);
+            }
+
+            // BlendColor factors + ReverseSubtract/Min/Max + BGRA8Unorm + WriteMask=0 (no-op).
+            req.pso.rt_pixel_format[0] = 80u; // MTLPixelFormatBGRA8Unorm
+            req.pso.rt_blend[0].src_rgb_blend = 11u;   // BlendColor
+            req.pso.rt_blend[0].dst_rgb_blend = 12u;   // OneMinusBlendColor
+            req.pso.rt_blend[0].rgb_blend_op = 2u;     // ReverseSubtract
+            req.pso.rt_blend[0].src_alpha_blend = 13u; // BlendAlpha
+            req.pso.rt_blend[0].dst_alpha_blend = 14u; // OneMinusBlendAlpha
+            req.pso.rt_blend[0].alpha_blend_op = 4u;   // Max
+            nm_intel_compiled_shader_v1 *s_bc = nullptr;
+            int rc_bc = compile_fn(&req, &s_bc);
+            check_cond(rc_bc == NM_INTEL_OK && s_bc != nullptr,
+                       "Xe3/fs_dual_src_blend BlendColor+BGRA8 rc==OK");
+            if (rc_bc == NM_INTEL_OK && s_bc) {
+                verify_shader_basics(s_bc, xe3_spec, NM_INTEL_BACKEND_JAY, "fs_blend_color");
+                free_fn(s_bc);
+            }
+
+            req.pso.rt_blend[0].color_write_mask = 0x0u; // WriteMaskNone
+            nm_intel_compiled_shader_v1 *s_wm0 = nullptr;
+            int rc_wm0 = compile_fn(&req, &s_wm0);
+            check_cond(rc_wm0 == NM_INTEL_OK && s_wm0 != nullptr,
+                       "Xe3/fs_dual_src_blend WriteMaskNone rc==OK");
+            if (rc_wm0 == NM_INTEL_OK && s_wm0) {
+                verify_shader_basics(s_wm0, xe3_spec, NM_INTEL_BACKEND_JAY, "fs_wm_none");
+                free_fn(s_wm0);
+            }
+        }
+
+        // (e) Fragment-stage Imageblock (by-value [[imageblock_data]] and pointer imageblock<T>).
+        for (const char *ib_entry : {"fs_imageblock_byval", "fs_imageblock_ptr"}) {
+            for (uint32_t flag_extra : {0u, NM_INTEL_REQ_FLAG_FORCE_BRW}) {
+                auto req = make_req(xe3_spec.pci_id, NM_INTEL_STAGE_FRAGMENT, flag_extra,
+                                    &tbdr_bc, ib_entry, 0u);
+                req.num_color_attachments = 1u;
+                req.pso.sample_count = 1u;
+                req.pso.imageblock_size_bytes = 16u;
+                nm_intel_compiled_shader_v1 *s = nullptr;
+                int rc = compile_fn(&req, &s);
+                const uint32_t exp_be = flag_extra ? NM_INTEL_BACKEND_BRW : NM_INTEL_BACKEND_JAY;
+                check_cond(rc == NM_INTEL_OK && s != nullptr,
+                           (std::string(flag_extra ? "Xe3-BRW/" : "Xe3-Jay/") + ib_entry + " rc==OK").c_str(),
+                           "rc=" + std::to_string(rc));
+                if (rc == NM_INTEL_OK && s) {
+                    verify_shader_basics(s, xe3_spec, exp_be, ib_entry);
+                    check_cond(s->imageblock_stride == 16u,
+                               "fragment imageblock reports imageblock_stride==16",
+                               "stride=" + std::to_string(s->imageblock_stride));
+                    check_cond(s->slm_size == 0u,
+                               "fragment imageblock lowers shared to L3 backing (slm_size==0)",
+                               "slm=" + std::to_string(s->slm_size));
+                    free_fn(s);
+                }
+            }
+        }
+
+        // (f) Two-tier Tile Shader compilation: auto 3D fast path vs GPGPU SLM path.
+        {
+            auto fast_req = make_req(xe3_spec.pci_id, NM_INTEL_STAGE_TILE, 0u,
+                                     &tbdr_bc, "tile_pure_per_pixel", 0u);
+            nm_intel_compiled_shader_v1 *fast_s = nullptr;
+            int fast_rc = compile_fn(&fast_req, &fast_s);
+            check_cond(fast_rc == NM_INTEL_OK && fast_s != nullptr,
+                       "Xe3/tile_pure_per_pixel auto 3D_FAST rc==OK",
+                       "rc=" + std::to_string(fast_rc));
+            if (fast_rc == NM_INTEL_OK && fast_s) {
+                verify_shader_basics(fast_s, xe3_spec, NM_INTEL_BACKEND_JAY, "tile_pure_per_pixel");
+                check_cond(fast_s->tile_exec_mode == NM_INTEL_TILE_EXEC_3D_FAST,
+                           "pure per-pixel tile shader selects tile_exec_mode==3D_FAST",
+                           "mode=" + std::to_string(fast_s->tile_exec_mode));
+                check_cond(fast_s->walker_kind == NM_INTEL_WALKER_NONE,
+                           "3D_FAST tile shader compiles as Fragment (walker_kind==NONE)",
+                           "walker=" + std::to_string(fast_s->walker_kind));
+                free_fn(fast_s);
+            }
+
+            auto slm_req = make_req(xe3_spec.pci_id, NM_INTEL_STAGE_TILE, 0u,
+                                    &tbdr_bc, "tile_slm_imageblock_barrier", 0u);
+            nm_intel_compiled_shader_v1 *slm_s = nullptr;
+            int slm_rc = compile_fn(&slm_req, &slm_s);
+            check_cond(slm_rc == NM_INTEL_OK && slm_s != nullptr,
+                       "Xe3/tile_slm_imageblock_barrier auto GPGPU_SLM rc==OK",
+                       "rc=" + std::to_string(slm_rc));
+            if (slm_rc == NM_INTEL_OK && slm_s) {
+                verify_shader_basics(slm_s, xe3_spec, NM_INTEL_BACKEND_JAY, "tile_slm_imageblock_barrier");
+                check_cond(slm_s->tile_exec_mode == NM_INTEL_TILE_EXEC_GPGPU_SLM,
+                           "barrier+imageblock tile shader selects tile_exec_mode==GPGPU_SLM",
+                           "mode=" + std::to_string(slm_s->tile_exec_mode));
+                check_cond(slm_s->imageblock_stride == 16u,
+                           "SLM tile shader reports imageblock_stride==16",
+                           "stride=" + std::to_string(slm_s->imageblock_stride));
+                check_cond(slm_s->has_barrier == 1u,
+                           "SLM tile shader reports has_barrier==1");
+                check_cond(slm_s->walker_kind == NM_INTEL_WALKER_COMPUTE,
+                           "GPGPU_SLM tile shader compiles as Compute (walker_kind==COMPUTE)");
+                free_fn(slm_s);
+            }
+
+            // Even if caller hints 3D_FAST, a workgroup barrier must safely stay on GPGPU_SLM.
+            slm_req.pso.tile_exec_mode_hint = NM_INTEL_TILE_EXEC_3D_FAST;
+            nm_intel_compiled_shader_v1 *guard_s = nullptr;
+            int guard_rc = compile_fn(&slm_req, &guard_s);
+            check_cond(guard_rc == NM_INTEL_OK && guard_s != nullptr,
+                       "Xe3/tile_slm_imageblock_barrier 3D_FAST hint fallback rc==OK");
+            if (guard_rc == NM_INTEL_OK && guard_s) {
+                check_cond(guard_s->tile_exec_mode == NM_INTEL_TILE_EXEC_GPGPU_SLM,
+                           "tile shader with barrier safely falls back to GPGPU_SLM");
+                free_fn(guard_s);
+            }
         }
     }
 

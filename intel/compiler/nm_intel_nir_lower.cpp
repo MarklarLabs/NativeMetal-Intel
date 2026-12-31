@@ -776,6 +776,8 @@ bool remove_unused_vulkan_desc_instr(nir_builder *b, nir_instr *instr, void *cb_
 bool lower_air_nir_for_intel(nir_shader *nir,
                              const struct intel_device_info *devinfo,
                              const struct brw_compiler *compiler,
+                             const struct nm_intel_compile_req_v1 *req,
+                             uint32_t fb_fetch_mask,
                              bool robust_buffer_access,
                              bool allow_systolic_dpas,
                              bool use_jay,
@@ -902,6 +904,13 @@ bool lower_air_nir_for_intel(nir_shader *nir,
     NIR_PASS(_, nir, nir_opt_constant_folding);
     NIR_PASS(_, nir, nir_opt_dead_cf);
     NIR_PASS(_, nir, nir_opt_dce);
+
+    // 1b. Lower Fragment-stage Imageblock to L3 Tile Backing Buffer and Fragment
+    //     ROG / same-draw FB fetch / NIR Shader-Side Blend epilogue before Stage Table lowering.
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+        intel_lower_fragment_imageblock_to_l3(nir, devinfo, out_info);
+        intel_lower_fs_rog_and_shader_side_blend(nir, devinfo, req, fb_fetch_mask, out_info);
+    }
 
     // 2. Lower Stage Table / buffer / texture / sampler intrinsics to Intel 64-bit
     //    stateless global memory accesses + bindless surface/sampler handles.
