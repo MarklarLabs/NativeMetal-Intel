@@ -125,6 +125,14 @@ bool lower_air_nir_for_intel(nir_shader *nir,
                              LoweredStageInfo &out_info,
                              std::string &out_err);
 
+// Shared Stage Table address & buffer slot loaders used by NIR lowering and internal CS builders.
+nir_def *load_stage_table_va(nir_builder *b, const struct intel_device_info *devinfo);
+nir_def *load_buffer_slot_va(nir_builder *b,
+                             const struct intel_device_info *devinfo,
+                             LoweredStageInfo *info,
+                             nir_def *table_va,
+                             nir_def *slot_idx);
+
 // Builds an internal Compute ASTC LDR 2D (all 14 block sizes 4x4..12x12) -> RGBA8 decode kernel
 // reading 128-bit blocks from Stage Table buffer slot 0, metadata {width, height, blocks_x,
 // dst_stride, block_w, block_h, dst_mode, flags} from slot 2, and writing RGBA8 unorm texels
